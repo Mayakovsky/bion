@@ -79,7 +79,17 @@ design.
 - **Cost tracking** — `bion cost` attributes tokens/estimated spend per agent seat from
   git-commit and message-send signals.
 - **Tasks** — `bion task` (create/list) over a ratified-backlog model; `ratified` is owner/
-  human-lane only, structurally unreachable from the runtime role's own grants.
+  human-lane only, structurally unreachable from the runtime role's own grants. Directive-class
+  packets (`directive`, `go`, `build`, `fix`, `reshoot`, `shoot`, `repair`) become tasks:
+  `queued` on send, `claimed` on consumption, `in_progress` on the recipient's first working state,
+  `done`/`blocked` on its `done`/`next`/`blocked` report.
+- **Agent state + Stop gate** — Claude Code hooks call `bion state <agent> <state>` (writes
+  `.bion/state/<agent>.json` + an `agent.state` event on change) and `bion gate <agent>` on `Stop`
+  (keeps the agent working while it has unread mail or owes a report). `bion mail wait <agent>
+  --max <secs>` blocks, token-free, until a packet lands. `bion status <agent>` (or the
+  `agent_status` view) shows state, current task, unread and last packets in/out. A
+  `PreToolUse` guard (`scripts/hooks/mail-guard.mjs`) refuses hand-written packets under
+  `.bion/mail/`. The daemon cross-checks the hooks against the agent's session-log activity.
 
 ## Local setup
 
@@ -95,8 +105,10 @@ pnpm test           # vitest run
 `pnpm db:start` / `pnpm db:stop` control the cluster. The cluster's data dir lives outside the
 repo (`~/.bion-pg`). `.env.local`/`.env.test` hold local-dev credentials and are gitignored.
 
-Day-to-day CLIs (`tsx src/cli/*.ts`, wired as `pnpm` scripts): `status`, `task`, `mail`, `cost`,
-`auto-report`, `check-heartbeat`. `pnpm daemon` runs the persistent loop; `pnpm mcp:desktop-mail`
+Day-to-day CLIs (`tsx src/cli/*.ts`, wired as `pnpm` scripts): `status`, `task`, `mail`, `state`,
+`gate`, `cost`, `auto-report`, `check-heartbeat`. `scripts/install-bion-cli.sh` puts a `bion`
+command (`scripts/bion` + `scripts/bion.cmd`) on PATH that runs any of them from any working
+directory (`bion mail poll --as kov`, `bion status kov`); `pnpm` scripts only work from the repo. `pnpm daemon` runs the persistent loop; `pnpm mcp:desktop-mail`
 runs the standalone mail MCP server.
 
 ## Layout
