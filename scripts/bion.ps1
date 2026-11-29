@@ -1,8 +1,8 @@
-# bion.ps1 — thin `bion <command>` shim (E2). Add scripts\ to PATH, or call directly:
-#   powershell -File scripts\bion.ps1 status
+# bion.ps1 — thin `bion <verb>` shim for PowerShell, any working directory. Prefer bion.cmd on PATH
+# (scripts/install-bion-cli.sh); this stays for callers of `powershell -File scripts\bion.ps1 status`.
 param([Parameter(Position = 0)][string]$Command = 'status', [Parameter(ValueFromRemainingArguments = $true)]$Rest)
 $repo = Split-Path -Parent $PSScriptRoot
-switch ($Command) {
-  'status' { & node --import tsx (Join-Path $repo 'src\cli\status.ts') @Rest }
-  default  { Write-Output "unknown command '$Command' (known: status)"; exit 2 }
-}
+$map = @{ mail = 'mail'; state = 'state'; gate = 'gate'; status = 'status'; task = 'task'; cost = 'cost'; 'auto-report' = 'autoReport'; 'check-heartbeat' = 'checkHeartbeat' }
+if (-not $map.ContainsKey($Command)) { Write-Output "unknown command '$Command' (known: $($map.Keys -join ', '))"; exit 2 }
+& node (Join-Path $repo 'node_modules\tsx\dist\cli.mjs') (Join-Path $repo "src\cli\$($map[$Command]).ts") @Rest
+exit $LASTEXITCODE
