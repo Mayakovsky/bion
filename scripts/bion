@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# bion — run any Bion CLI verb from ANY working directory (coordination overhaul §7.0.1).
+#
+# Root cause this fixes: every entry used `node --import tsx ...`, and Node resolves `tsx` from the
+# CURRENT directory, so from emanate\* (or C:\Users\kidco\dev) the CLI died with ERR_MODULE_NOT_FOUND
+# before doing anything. Here tsx is loaded by absolute path from the repo's own node_modules.
+#
+# Install: scripts/install-bion-cli.sh copies this (and bion.cmd) into ~/bin, which is on PATH.
+R="${BION_REPO:-C:/Users/kidco/dev/bion/repo}"
+verb="${1:-status}"; [ $# -gt 0 ] && shift
+case "$verb" in
+  mail|state|gate|status|task|cost) f="$verb" ;;
+  auto-report) f=autoReport ;;
+  check-heartbeat) f=checkHeartbeat ;;
+  *) echo "bion: unknown verb '$verb' (mail state gate status task cost auto-report check-heartbeat)" >&2; exit 2 ;;
+esac
+exec node "$R/node_modules/tsx/dist/cli.mjs" "$R/src/cli/$f.ts" "$@"

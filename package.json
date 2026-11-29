@@ -15,6 +15,8 @@
     "cost": "tsx src/cli/cost.ts",
     "task": "tsx src/cli/task.ts",
     "mail": "tsx src/cli/mail.ts",
+    "state": "tsx src/cli/state.ts",
+    "gate": "tsx src/cli/gate.ts",
     "mcp:desktop-mail": "tsx src/mcp/desktopMail.ts",
     "auto-report": "tsx src/cli/autoReport.ts",
     "test": "vitest run --reporter=default --reporter=json --outputFile=.bion-test-result.json",

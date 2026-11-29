@@ -6,6 +6,10 @@ import { KovAdapter } from '../adapters/kov.js'
 import { DesktopAdapter } from '../adapters/desktop.js'
 import { isValidProjectName, RESERVED_BOX_NAMES } from '../mailbox/mailbox.js'
 import type { AgentAdapter, DispatchResult, PollResult } from '../adapters/types.js'
+import { claimTaskForMessage, closeTasksForReport, createDirectiveTask, DIRECTIVE_INTENTS, CLOSING_INTENTS } from '../core/directiveTasks.js'
+import { patchState, readState, unreadCount } from '../core/agentState.js'
+import { waitForMail } from '../core/gate.js'
+import { pool } from '../db/pool.js'
 
 // `bion mail send` / `bion mail poll` — CLI over the mailbox that already exists
 // (src/mailbox/mailbox.ts, src/adapters/*.ts). Same argv-parsing approach as `bion task`
@@ -117,7 +121,7 @@ export async function sendMail(args: SendArgs, opts: { mailRoot?: string } = {})
 
   const body = serialize(msg)
   const recipient = adapterFor(args.to, opts.mailRoot)
-  return recipient.dispatch({
+  const result = await recipient.dispatch({
     sender: args.from,
     recipient: args.to,
     body,
@@ -127,11 +131,48 @@ export async function sendMail(args: SendArgs, opts: { mailRoot?: string } = {})
     summary: args.summary,
     project: args.project,
   })
+  if (result.deduped) return result
+
+  // Directives are tasks (§7.4): a directive-class packet queues one for its recipient; a done/next/
+  // blocked report from the sender closes or blocks the sender's own task.
+  if (DIRECTIVE_INTENTS.has(args.intent)) {
+    result.task = await createDirectiveTask(result.message, args.intent, args.note)
+  }
+  if (CLOSING_INTENTS[args.intent]) {
+    result.closed = await closeTasksForReport(args.from, args.intent, { task: args.fields.task, refs: args.refs })
+    const cur = readState(args.from)?.current_task
+    if (cur && result.closed.some((t) => t.id === cur.id)) patchState(args.from, { current_task: null })
+  }
+  return result
 }
 
 export async function pollMail(args: PollArgs, opts: { mailRoot?: string } = {}): Promise<PollResult> {
   const self = adapterFor(args.as, opts.mailRoot)
-  return self.pollStatus()
+  const result = await self.pollStatus()
+  // Consumption claims the task each directive created (§7.4); the newest claim becomes current.
+  for (const c of result.consumed) {
+    const t = await claimTaskForMessage(c.message.id)
+    if (t) {
+      patchState(args.as, {
+        current_task: { id: t.id, status: t.status, message_ref: t.message_ref, since: new Date().toISOString() },
+      })
+    }
+  }
+  patchState(args.as, { unread_count: unreadCount(args.as, opts.mailRoot) })
+  return result
+}
+
+export interface WaitArgs {
+  agent: string
+  max: number
+}
+
+export function parseWaitArgs(argv: string[]): WaitArgs {
+  const { positional, flags } = parseMailArgv(argv)
+  const agent = positional[0] ?? flags.as
+  const max = Number(flags.max ?? 540)
+  if (!agent || !Number.isFinite(max) || max <= 0) throw new Error('usage: bion mail wait <agent> [--max <secs>]')
+  return { agent, max }
 }
 
 export function formatPollResult(result: PollResult): string {
@@ -156,12 +197,18 @@ async function main(): Promise<void> {
     const result = await sendMail(parseSendArgs(rest))
     console.log(`message id: ${result.message.id}`)
     console.log(`path: ${result.path}`)
+    if (result.task) console.log(`task: ${result.task.id} (${result.task.status})`)
+    for (const t of result.closed ?? []) console.log(`task ${t.id} -> ${t.status}`)
     if (result.deduped) console.log('(deduped: identical packet already existed)')
   } else if (cmd === 'poll') {
     const result = await pollMail(parsePollArgs(rest))
     console.log(formatPollResult(result))
+  } else if (cmd === 'wait') {
+    const w = parseWaitArgs(rest)
+    const r = await waitForMail(w.agent, w.max, { exec: pool() })
+    console.log(r.timedOut ? `(no mail after ${w.max}s)` : `mail: ${r.ids.join(' ')}`)
   } else {
-    throw new Error('usage: bion mail <send|poll> ...')
+    throw new Error('usage: bion mail <send|poll|wait> ...')
   }
 }
 

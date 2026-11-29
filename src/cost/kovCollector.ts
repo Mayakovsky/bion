@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, relative, sep } from 'node:path'
 import type { Executor } from '../db/pool.js'
@@ -9,13 +9,14 @@ import { estimateCost } from './pricing.js'
 // exact per-turn token counts, not an estimate).
 //
 // Reads Claude Code CLI's own local session logs directly — no ccusage dependency, since all we
-// need is the same JSONL Claude Code already writes. Runs on-demand (event-driven, Q1: no timer).
+// need is the same JSONL Claude Code already writes. Triggered by a new git commit (handler.ts) and,
+// since the coordination overhaul (§7.0.3), by the daemon on a timer as a fallback: the commit trigger
+// alone went silent on 27 Nov when Kov's work stopped producing commits in watched repos.
 //
-// Known tradeoff: this does a full rescan of every session file on each call. Correctness doesn't
-// depend on incremental reads — recordEvent's dedup_key (cost.kov:<requestId>) makes a rescan of
-// an already-recorded line a DB-level no-op — but it does mean cost scales with total log volume,
-// not just what's new since the last call. Acceptable for a measurement-only, event-driven module;
-// revisit with a per-file high-water mark if scan time becomes a problem in practice.
+// Incremental by file: a per-process cache of each file's size+mtime skips files unchanged since the
+// last scan (the daemon's timer would otherwise re-read every log, 100+ MB, every few minutes).
+// Correctness never depends on the cache — recordEvent's dedup_key (cost.kov:<requestId>) makes a
+// re-read of an already-recorded line a DB-level no-op — so a fresh process simply rescans once.
 
 export function defaultClaudeProjectsRoot(): string {
   return process.env.BION_CLAUDE_PROJECTS_ROOT ?? join(homedir(), '.claude', 'projects')
@@ -103,9 +104,18 @@ export interface CollectKovCostResult {
  * trigger_class is the Claude Code project-folder slug (e.g. `C--Users-you-dev-bion-repo`) —
  * the only "why" signal a plain session log actually gives us, not an invented category.
  */
-export async function collectKovCost(deps: { root?: string; exec?: Executor } = {}): Promise<CollectKovCostResult> {
+const fileSeen = new Map<string, string>() // path -> "size:mtimeMs" at the last successful read
+
+/** Forget the incremental cache (tests). */
+export function resetKovScanCache(): void {
+  fileSeen.clear()
+}
+
+export async function collectKovCost(deps: { root?: string; exec?: Executor; incremental?: boolean } = {}): Promise<CollectKovCostResult> {
   const root = deps.root ?? defaultClaudeProjectsRoot()
+  const incremental = deps.incremental ?? false
   const files = listJsonlFiles(root)
+  const marks: [string, string][] = [] // committed to fileSeen only after every record is written
 
   const seen = new Map<string, UsageRecord>()
   let skipped = 0
@@ -113,12 +123,17 @@ export async function collectKovCost(deps: { root?: string; exec?: Executor } = 
   for (const file of files) {
     const projectSlug = relative(root, file).split(sep)[0] || 'unknown'
     let content: string
+    let mark = ''
     try {
+      const st = statSync(file)
+      mark = `${st.size}:${st.mtimeMs}`
+      if (incremental && fileSeen.get(file) === mark) continue
       content = readFileSync(file, 'utf8')
     } catch {
       skipped++
       continue
     }
+    if (incremental) marks.push([file, mark])
     for (const line of content.split('\n')) {
       const rec = parseLine(line, projectSlug)
       if (rec && !seen.has(rec.requestId)) seen.set(rec.requestId, rec)
@@ -154,5 +169,6 @@ export async function collectKovCost(deps: { root?: string; exec?: Executor } = 
     else recorded++
   }
 
+  for (const [f, m] of marks) fileSeen.set(f, m)
   return { scanned: seen.size, recorded, deduped, skipped }
 }
