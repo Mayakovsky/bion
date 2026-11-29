@@ -15,6 +15,7 @@ import { ensureClusterUp, type EnsureClusterOptions } from './cluster.js'
 import { acquireLock, releaseLock, pidfilePath } from './lock.js'
 import { heartbeatPath, writeHeartbeat, type Heartbeat } from './heartbeat.js'
 import { env } from '../env.js'
+import { createKovWatchState, kovWatchTick, type KovWatchOptions } from './kovWatch.js'
 
 // Persistent daemon — makes Bion a live process so the outbox, watchers, and (later)
 // the Auto Mode loop actually run. Local-while-machine-is-up is the accepted posture; the
@@ -47,6 +48,9 @@ export interface DaemonOptions {
   cluster?: EnsureClusterOptions | false
   /** Single-instance pidfile path override (tests isolate this). */
   pidfile?: string
+  /** Kov watch (kovWatch.ts): the kov-collector's timer fallback + the session-log second opinion on
+   *  Kov's hook state. Off unless given (tests); the real daemon passes {}. */
+  kovWatch?: KovWatchOptions
   /** Extension hook (Auto Mode / usage checks are wired in here in E3). */
   onTick?: (tick: number) => Promise<void>
 }
@@ -58,6 +62,7 @@ export interface DaemonOptions {
 const gitPollState = createGitPollState()
 const testPollState = createTestPollState()
 const ciPollState = createCIPollState()
+const kovWatchState = createKovWatchState()
 function watchedRepos(): RepoRef[] {
   return discoverRepos(env.devRoot)
 }
@@ -82,6 +87,13 @@ export async function tick(n: number, opts: DaemonOptions = {}): Promise<Heartbe
     if (opts.watchTests ?? true) await pollTests(watchedRepos(), testPollState, deps)
     if (opts.watchCI ?? true) {
       await pollCI(watchedRepos(), ciPollState, deps, { pollIntervalMs: opts.ciPollIntervalMs })
+    }
+  }
+  if (opts.kovWatch) {
+    try {
+      await kovWatchTick(kovWatchState, opts.kovWatch)
+    } catch (err) {
+      console.error('[daemon] kov watch failed (tick unaffected):', (err as Error).message)
     }
   }
   if (opts.onTick) await opts.onTick(n)
@@ -223,7 +235,7 @@ console.log('[daemon] module loaded, isMain=', isMain) // startup trace
 if (isMain) {
   // Real daemon: each tick also runs usage check + one Auto Mode step (default shadow: logs, no dispatch).
   const { autoTick } = await import('../auto/autoMode.js')
-  runDaemon({ onTick: () => autoTick({}) }).catch((err) => {
+  runDaemon({ kovWatch: {}, onTick: () => autoTick({}) }).catch((err) => {
     console.error('[daemon] fatal:', err)
     process.exit(1)
   })
