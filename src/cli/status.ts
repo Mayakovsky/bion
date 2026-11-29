@@ -6,6 +6,7 @@ import { query, closePool } from '../db/pool.js'
 import { selectDispatchable } from '../loop/dispatcher.js'
 import { reactiveMode } from '../loop/reactive.js'
 import { isDaemonAlive, readHeartbeat, heartbeatPath, type Heartbeat } from '../daemon/heartbeat.js'
+import { readState, type AgentStateFile } from '../core/agentState.js'
 
 // `bion status` (E2) — read-only console surface for Forces, no Desktop session required.
 
@@ -91,13 +92,59 @@ export function formatStatus(d: StatusData): string {
   return lines.join('\n')
 }
 
+export interface AgentStatusData {
+  agent: string
+  /** From the hooks' state file (.bion/state/<agent>.json): the freshest view. */
+  file: AgentStateFile | null
+  /** From the `agent_status` view (DB only). */
+  db: Record<string, unknown> | null
+}
+
+/** `bion status <agent>`: state, since, session, cwd, current task + age, unread, last packets in/out. */
+export async function collectAgentStatus(agent: string): Promise<AgentStatusData> {
+  const res = await query<Record<string, unknown>>(`SELECT * FROM agent_status WHERE agent = $1`, [agent])
+  return { agent, file: readState(agent), db: res.rows[0] ?? null }
+}
+
+function iso(ts: unknown): string {
+  if (!ts) return '-'
+  const d = ts instanceof Date ? ts : new Date(String(ts))
+  return Number.isFinite(d.getTime()) ? d.toISOString() : String(ts)
+}
+
+function ago(ts: unknown): string {
+  if (!ts) return '-'
+  const ms = Date.now() - new Date(ts as string).getTime()
+  if (!Number.isFinite(ms)) return '-'
+  const s = Math.round(ms / 1000)
+  return s < 120 ? `${s}s ago` : s < 7200 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`
+}
+
+export function formatAgentStatus(d: AgentStatusData): string {
+  const f = d.file
+  const db = d.db ?? {}
+  const task = f?.current_task ?? (db.current_task ? { id: db.current_task as string, status: db.current_task_status as string, since: '' } : null)
+  return [
+    `AGENT ${d.agent}`,
+    `state:     ${f?.state ?? db.state ?? 'unknown'} since ${iso(f?.since ?? db.since)} (${ago(f?.since ?? db.since)})`,
+    `last hook: ${f ? `${f.ts} (${ago(f.ts)})${f.last_tool ? ` tool=${f.last_tool}` : ''}${f.why ? ` why=${f.why}` : ''}` : '-'}`,
+    `session:   ${f?.session_id ?? db.session_id ?? '-'}`,
+    `cwd:       ${f?.cwd ?? db.cwd ?? '-'}`,
+    `task:      ${task ? `${task.id} (${task.status}, ${ago(task.since || db.since)})` : '(none)'}`,
+    `unread:    ${f?.unread_count ?? '-'} on disk, ${db.unread_count ?? '-'} unconsumed in DB`,
+    `last in:   ${db.last_in_id ?? '-'} ${db.last_in_ts ? `${iso(db.last_in_ts)} (${ago(db.last_in_ts)})` : ''}`,
+    `last out:  ${db.last_out_id ?? '-'} ${db.last_out_ts ? `${iso(db.last_out_ts)} (${ago(db.last_out_ts)})` : ''}`,
+  ].join('\n')
+}
+
 const isMain = !!process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
 if (isMain) {
-  collectStatus()
-    .then((d) => {
-      console.log(formatStatus(d))
-      return closePool()
-    })
+  const agent = process.argv[2]
+  const run = agent
+    ? collectAgentStatus(agent).then((d) => console.log(formatAgentStatus(d)))
+    : collectStatus().then((d) => console.log(formatStatus(d)))
+  run
+    .then(() => closePool())
     .then(() => process.exit(0))
     .catch((err) => {
       console.error('bion status failed:', err.message)

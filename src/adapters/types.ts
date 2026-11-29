@@ -1,4 +1,4 @@
-import type { Message } from '../core/types.js'
+import type { Message, Task } from '../core/types.js'
 
 // AgentAdapter — reuses the M6 ChannelIngress shape (dispatch / pollStatus / capabilities).
 // Agents are "channels"; they never talk to each other directly, only through Bion.
@@ -21,6 +21,10 @@ export interface DispatchResult {
   path: string
   /** true if an identical message already existed (dedup_key) — re-dispatch was a no-op. */
   deduped: boolean
+  /** The `queued` task a directive-class packet created (set by `bion mail send`, §7.4). */
+  task?: Task & { message_ref: string | null }
+  /** Tasks a done/next/blocked report closed or blocked (set by `bion mail send`, §7.4). */
+  closed?: (Task & { message_ref: string | null })[]
 }
 
 export interface ConsumedPacket {

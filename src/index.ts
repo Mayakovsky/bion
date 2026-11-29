@@ -78,3 +78,17 @@ export { query, withTransaction, closePool, pool } from './db/pool.js'
 export { env, parseDbUrl, resolveEnvPath } from './env.js'
 export { repoRoot, repoPath } from './paths.js'
 export type * from './core/types.js'
+export {
+  setState, readState, writeStateFile, patchState, statePath, stateDir, unreadCount, isAgentState, AGENT_STATES,
+} from './core/agentState.js'
+export type { AgentStateFile, AgentStateName, CurrentTask, SetStateOptions, SetStateResult } from './core/agentState.js'
+export { gate, waitForMail, REASON_UNREAD, REASON_REPORT } from './core/gate.js'
+export type { GateDecision, StopHookInput, WaitResult } from './core/gate.js'
+export {
+  createDirectiveTask, claimTaskForMessage, closeTasksForReport, openTasksFor, directiveTaskId, DIRECTIVE_INTENTS, CLOSING_INTENTS,
+} from './core/directiveTasks.js'
+export type { DirectiveTask } from './core/directiveTasks.js'
+export { kovWatchTick, createKovWatchState, projectSlug, newestLogMtime } from './daemon/kovWatch.js'
+export { resetKovScanCache } from './cost/kovCollector.js'
+export { collectAgentStatus, formatAgentStatus } from './cli/status.js'
+export { parseWaitArgs } from './cli/mail.js'

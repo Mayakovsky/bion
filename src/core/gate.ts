@@ -1,0 +1,164 @@
+import { existsSync, readdirSync, watch, type FSWatcher } from 'node:fs'
+import { basename, join } from 'node:path'
+import type { Executor } from '../db/pool.js'
+import { listBox, mailboxRoot } from '../mailbox/mailbox.js'
+import { patchState, readState, setState, type AgentStateFile } from './agentState.js'
+
+// Stop gate (coordination overhaul §3B / §7.2) and the cheap wait (§3C1).
+//
+// `bion gate <agent>` is the agent's Claude Code `Stop` hook. Claude Code keeps the agent working when
+// a Stop hook prints {"decision":"block","reason":...}; the directive's {"continue":true,...} shape is
+// emitted alongside it (continue:true is Claude Code's default and harmless), so both readings hold.
+
+export const REASON_UNREAD = 'unread mail: poll and act'
+export const REASON_REPORT = 'send status packet (done/blocked/next)'
+
+export interface StopHookInput {
+  session_id?: string
+  cwd?: string
+  stop_hook_active?: boolean
+}
+
+export interface GateDecision {
+  /** null = allow the stop. */
+  reason: string | null
+  /** What to print on stdout for Claude Code. */
+  output: Record<string, unknown>
+  /** Why the gate allowed a stop it would otherwise have blocked (loop guard / DB down). */
+  note?: string
+}
+
+export interface GateDeps {
+  stateRoot?: string
+  mailRoot?: string
+  /** DB executor; when absent or failing, the gate decides from the mailbox files alone. */
+  exec?: Executor
+  now?: Date
+}
+
+/** True when `agent` holds an open task and has sent no packet since the turn began. */
+async function owesReport(agent: string, state: AgentStateFile | null, exec: Executor): Promise<boolean> {
+  const open = await exec.query<{ id: string }>(
+    `SELECT id FROM tasks WHERE owner = $1 AND status IN ('claimed','in_progress') LIMIT 1`,
+    [agent],
+  )
+  if (!open.rows.length) return false
+  const since = state?.turn_started ?? state?.since ?? new Date(0).toISOString()
+  const sent = await exec.query<{ id: string }>(`SELECT id FROM messages WHERE sender = $1 AND ts >= $2 LIMIT 1`, [
+    agent,
+    since,
+  ])
+  return sent.rows.length === 0
+}
+
+export async function gate(agent: string, input: StopHookInput, deps: GateDeps = {}): Promise<GateDecision> {
+  const state = readState(agent, deps.stateRoot)
+  let reason: string | null = null
+  let note: string | undefined
+
+  if (listBox(agent, 'unread', deps.mailRoot).length > 0) {
+    reason = REASON_UNREAD
+  } else if (deps.exec) {
+    try {
+      if (await owesReport(agent, state, deps.exec)) reason = REASON_REPORT
+    } catch (err) {
+      note = `task check skipped (DB): ${(err as Error).message}`
+    }
+  }
+
+  // Loop guard: the same reason twice in a row while Claude Code is already continuing from a Stop
+  // hook means the agent could not clear it; let it stop rather than spin.
+  if (reason && input.stop_hook_active && state?.gate_last_reason === reason && (state?.gate_hits ?? 0) >= 1) {
+    note = `loop guard: "${reason}" twice in a row`
+    reason = null
+  }
+
+  if (reason) {
+    patchState(agent, { gate_last_reason: reason, gate_hits: (state?.gate_last_reason === reason ? state.gate_hits : 0) + 1 }, deps.stateRoot)
+    return { reason, output: { continue: true, decision: 'block', reason }, note }
+  }
+
+  await setState(agent, 'idle', {
+    session: input.session_id,
+    cwd: input.cwd,
+    why: note ?? 'gate: nothing pending',
+    stateRoot: deps.stateRoot,
+    mailRoot: deps.mailRoot,
+    exec: deps.exec,
+    now: deps.now,
+  })
+  patchState(agent, { gate_last_reason: null, gate_hits: 0 }, deps.stateRoot)
+  return { reason: null, output: {}, note }
+}
+
+// ── bion mail wait ───────────────────────────────────────────────────────────────────────────────
+
+/** Every unread directory for `agent` (flat box + one per project) that exists now. */
+function unreadDirs(agent: string, mailRoot?: string): string[] {
+  const recipientDir = join(mailboxRoot(mailRoot ?? ''), agent)
+  const dirs = [join(recipientDir, 'unread')]
+  if (existsSync(recipientDir)) {
+    for (const name of readdirSync(recipientDir)) {
+      if (['unread', 'read', 'flagged', '.tmp'].includes(name)) continue
+      dirs.push(join(recipientDir, name, 'unread'))
+    }
+  }
+  return dirs.filter((d) => existsSync(d))
+}
+
+export interface WaitResult {
+  /** Packet ids (file names without .md) unread when the wait returned; empty on timeout. */
+  ids: string[]
+  timedOut: boolean
+  waitedMs: number
+}
+
+/**
+ * Block until `agent` has an unread packet or `maxSecs` pass. Returns at once when one is already
+ * waiting. Uses fs.watch on every unread dir, with a 1 s poll as the fallback (fs.watch can miss
+ * events on some Windows volumes, and a project dir created mid-wait has no watcher yet).
+ * Writes state `waiting-mail` on entry and `working` on exit.
+ */
+export async function waitForMail(
+  agent: string,
+  maxSecs: number,
+  deps: { stateRoot?: string; mailRoot?: string; exec?: Executor; pollMs?: number } = {},
+): Promise<WaitResult> {
+  const t0 = Date.now()
+  const pending = (): string[] => listBox(agent, 'unread', deps.mailRoot).map((p) => basename(p, '.md'))
+
+  let ids = pending()
+  if (ids.length) return { ids, timedOut: false, waitedMs: 0 }
+
+  await setState(agent, 'waiting-mail', { why: `mail wait --max ${maxSecs}`, ...deps })
+  const watchers: FSWatcher[] = []
+  try {
+    ids = await new Promise<string[]>((resolve) => {
+      let done = false
+      const finish = (v: string[]): void => {
+        if (done) return
+        done = true
+        clearInterval(poll)
+        clearTimeout(limit)
+        resolve(v)
+      }
+      const check = (): void => {
+        const now = pending()
+        if (now.length) finish(now)
+      }
+      for (const d of unreadDirs(agent, deps.mailRoot)) {
+        try {
+          watchers.push(watch(d, () => check()))
+        } catch {
+          /* poll covers it */
+        }
+      }
+      const poll = setInterval(check, deps.pollMs ?? 1000)
+      const limit = setTimeout(() => finish([]), maxSecs * 1000)
+    })
+  } finally {
+    for (const w of watchers) w.close()
+  }
+  await setState(agent, 'working', { why: ids.length ? `mail arrived: ${ids.join(',')}` : 'mail wait timed out', ...deps })
+  return { ids, timedOut: ids.length === 0, waitedMs: Date.now() - t0 }
+}
