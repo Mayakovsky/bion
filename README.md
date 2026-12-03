@@ -82,7 +82,9 @@ design.
   human-lane only, structurally unreachable from the runtime role's own grants. Directive-class
   packets (`directive`, `go`, `build`, `fix`, `reshoot`, `shoot`, `repair`) become tasks:
   `queued` on send, `claimed` on consumption, `in_progress` on the recipient's first working state,
-  `done`/`blocked` on its `done`/`next`/`blocked` report.
+  `done`/`blocked` on its `done`/`closed`/`blocked` report (`next` reports progress and keeps the task
+  open). A report names its task by task id, message id or packet file id; one that matches nothing
+  prints a warning.
 - **Agent state + Stop gate** — Claude Code hooks call `bion state <agent> <state>` (writes
   `.bion/state/<agent>.json` + an `agent.state` event on change) and `bion gate <agent>` on `Stop`
   (keeps the agent working while it has unread mail or owes a report). `bion mail wait <agent>

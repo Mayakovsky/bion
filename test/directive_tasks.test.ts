@@ -2,9 +2,9 @@ import { describe, it, expect } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, mkdirSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import {
-  sendMail, pollMail, query, readState, patchState, setState, pool,
+  sendMail, pollMail, formatPollResult, collectAgentStatus, formatAgentStatus, query, readState, patchState, setState, pool,
   kovWatchTick, createKovWatchState, projectSlug, resetKovScanCache, parseWaitArgs,
 } from '../src/index.js'
 
@@ -56,6 +56,69 @@ describe('directive tasks through bion mail', () => {
     const n = await sendMail({ from: 'desktop', to: 'kov', intent: 'ack', refs: ['doc.md'], fields: {}, note: `ack ${randomUUID()}` }, { mailRoot })
     expect(n.task).toBeUndefined()
     patchState('kov', { current_task: null })
+  })
+
+  const directive = async (mailRoot: string) => {
+    const d = await sendMail({ from: 'desktop', to: 'kov', intent: 'directive', refs: ['doc.md'], fields: {}, note: `d ${randomUUID()}` }, { mailRoot })
+    const polled = await pollMail({ as: 'kov' }, { mailRoot })
+    return { id: d.task!.id, fileId: basename(d.path, '.md'), messageId: d.message.id, rendered: formatPollResult(polled) }
+  }
+  const report = (mailRoot: string, intent: string, refs: string[], fields: Record<string, string> = {}) =>
+    sendMail({ from: 'kov', to: 'desktop', intent, refs, fields, note: `r ${randomUUID()}` }, { mailRoot })
+
+  it('poll prints the task id', async () => {
+    const mailRoot = mkdtempSync(join(tmpdir(), 'bion-dt-'))
+    const d = await directive(mailRoot)
+    expect(d.rendered).toContain(`task: ${d.id} (claimed)`)
+    await report(mailRoot, 'done', [], { task: d.id })
+  })
+
+  it('closes by packet file id, in the task field or in refs, full or short', async () => {
+    const mailRoot = mkdtempSync(join(tmpdir(), 'bion-dt-'))
+    const a = await directive(mailRoot)
+    const b = await directive(mailRoot)
+    const c = await directive(mailRoot)
+    const ra = await report(mailRoot, 'done', [], { task: `msg-${a.fileId.slice(0, 8)}` })
+    expect(ra.closed?.map((t) => t.id)).toEqual([a.id])
+    const rb = await report(mailRoot, 'done', [b.fileId])
+    expect(rb.closed?.map((t) => t.id)).toEqual([b.id])
+    const rc = await report(mailRoot, 'closed', [`msg ${c.messageId.slice(0, 8)}`])
+    expect(rc.closed?.map((t) => t.id)).toEqual([c.id])
+    expect((await task(c.id))!.status).toBe('done')
+  })
+
+  it('warns and closes nothing when the named task or refs match nothing', async () => {
+    const mailRoot = mkdtempSync(join(tmpdir(), 'bion-dt-'))
+    const d = await directive(mailRoot)
+    const bad = await report(mailRoot, 'done', [], { task: 'msg-00000000' })
+    expect(bad.closed).toEqual([])
+    expect(bad.warning).toContain('msg-00000000')
+    const refs = await report(mailRoot, 'blocked', [randomUUID()])
+    expect(refs.closed).toEqual([])
+    expect(refs.warning).toContain(d.id)
+    expect((await task(d.id))!.status).toBe('claimed')
+    await report(mailRoot, 'done', [], { task: d.id })
+    const again = await report(mailRoot, 'done', [], { task: d.id })
+    expect(again.warning).toContain('already closed')
+  })
+
+  it('next keeps the task open', async () => {
+    const mailRoot = mkdtempSync(join(tmpdir(), 'bion-dt-'))
+    const d = await directive(mailRoot)
+    const n = await report(mailRoot, 'next', [d.messageId], { task: d.id })
+    expect(n.closed).toBeUndefined()
+    expect((await task(d.id))!.status).toBe('claimed')
+    await report(mailRoot, 'done', [], { task: d.id })
+  })
+
+  it('status shows the open task with its age from creation, not the agent-state time', async () => {
+    const mailRoot = mkdtempSync(join(tmpdir(), 'bion-dt-'))
+    const d = await directive(mailRoot)
+    const data = await collectAgentStatus('kov')
+    expect(data.task?.id).toBe(d.id)
+    const old = { ...data, task: { ...data.task!, created: new Date(Date.now() - 7 * 3600_000) } }
+    expect(formatAgentStatus(old)).toContain(`${d.id} (claimed, created 7h ago)`)
+    await report(mailRoot, 'done', [], { task: d.id })
   })
 
   it('parseWaitArgs takes the agent positionally and defaults --max to 540', () => {

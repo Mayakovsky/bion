@@ -23,14 +23,18 @@ export interface DispatchResult {
   deduped: boolean
   /** The `queued` task a directive-class packet created (set by `bion mail send`, §7.4). */
   task?: Task & { message_ref: string | null }
-  /** Tasks a done/next/blocked report closed or blocked (set by `bion mail send`, §7.4). */
+  /** Tasks a done/closed/blocked report closed or blocked (set by `bion mail send`, §7.4). */
   closed?: (Task & { message_ref: string | null })[]
+  /** Set when such a report named a task but changed none. */
+  warning?: string
 }
 
 export interface ConsumedPacket {
   message: Message
   content: string
   path: string
+  /** The task this packet created, as claimed by the poll (set by `bion mail poll`, §7.4). */
+  task?: Task & { message_ref: string | null }
 }
 
 export interface FlaggedPacket {

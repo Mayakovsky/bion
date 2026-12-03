@@ -98,12 +98,20 @@ export interface AgentStatusData {
   file: AgentStateFile | null
   /** From the `agent_status` view (DB only). */
   db: Record<string, unknown> | null
+  /** The open task, read from `tasks`: the hooks' current one while it is open, else the latest touched. */
+  task: { id: string; status: string; created: Date } | null
 }
 
 /** `bion status <agent>`: state, since, session, cwd, current task + age, unread, last packets in/out. */
 export async function collectAgentStatus(agent: string): Promise<AgentStatusData> {
   const res = await query<Record<string, unknown>>(`SELECT * FROM agent_status WHERE agent = $1`, [agent])
-  return { agent, file: readState(agent), db: res.rows[0] ?? null }
+  const file = readState(agent)
+  const task = await query<{ id: string; status: string; created: Date }>(
+    `SELECT id, status, created FROM tasks WHERE owner = $1 AND status IN ('claimed','in_progress')
+     ORDER BY (id = $2) DESC, updated DESC LIMIT 1`,
+    [agent, file?.current_task?.id ?? ''],
+  )
+  return { agent, file, db: res.rows[0] ?? null, task: task.rows[0] ?? null }
 }
 
 function iso(ts: unknown): string {
@@ -123,14 +131,13 @@ function ago(ts: unknown): string {
 export function formatAgentStatus(d: AgentStatusData): string {
   const f = d.file
   const db = d.db ?? {}
-  const task = f?.current_task ?? (db.current_task ? { id: db.current_task as string, status: db.current_task_status as string, since: '' } : null)
   return [
     `AGENT ${d.agent}`,
     `state:     ${f?.state ?? db.state ?? 'unknown'} since ${iso(f?.since ?? db.since)} (${ago(f?.since ?? db.since)})`,
     `last hook: ${f ? `${f.ts} (${ago(f.ts)})${f.last_tool ? ` tool=${f.last_tool}` : ''}${f.why ? ` why=${f.why}` : ''}` : '-'}`,
     `session:   ${f?.session_id ?? db.session_id ?? '-'}`,
     `cwd:       ${f?.cwd ?? db.cwd ?? '-'}`,
-    `task:      ${task ? `${task.id} (${task.status}, ${ago(task.since || db.since)})` : '(none)'}`,
+    `task:      ${d.task ? `${d.task.id} (${d.task.status}, created ${ago(d.task.created)})` : '(none)'}`,
     `unread:    ${f?.unread_count ?? '-'} on disk, ${db.unread_count ?? '-'} unconsumed in DB`,
     `last in:   ${db.last_in_id ?? '-'} ${db.last_in_ts ? `${iso(db.last_in_ts)} (${ago(db.last_in_ts)})` : ''}`,
     `last out:  ${db.last_out_id ?? '-'} ${db.last_out_ts ? `${iso(db.last_out_ts)} (${ago(db.last_out_ts)})` : ''}`,
