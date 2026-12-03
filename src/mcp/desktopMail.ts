@@ -73,8 +73,13 @@ export function createDesktopMailServer(): McpServer {
           project: args.project,
         })
         const dedupNote = result.deduped ? ' (deduped: identical packet already existed)' : ''
+        const taskNote = [
+          ...(result.task ? [`task: ${result.task.id} (${result.task.status})`] : []),
+          ...(result.closed ?? []).map((t) => `task ${t.id} -> ${t.status}`),
+          ...(result.warning ? [`WARNING: ${result.warning}`] : []),
+        ].map((l) => `\n${l}`).join('')
         return {
-          content: [{ type: 'text', text: `sent: message id ${result.message.id}, path ${result.path}${dedupNote}` }],
+          content: [{ type: 'text', text: `sent: message id ${result.message.id}, path ${result.path}${dedupNote}${taskNote}` }],
         }
       } catch (err) {
         return { isError: true, content: [{ type: 'text', text: `send_mail failed: ${(err as Error).message}` }] }

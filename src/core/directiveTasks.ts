@@ -4,10 +4,10 @@ import type { Message, Task } from './types.js'
 // Directives are tasks (coordination overhaul §3E / §7.4). A directive-class packet creates a task for
 // its recipient (`queued`); consuming the packet claims it (`claimed`); the recipient's first
 // `bion state working` after the claim starts it (`in_progress`, see agentState.ts); the recipient's
-// report packet closes it (`done`) or parks it (`blocked`).
+// `done`/`closed` report closes it and `blocked` parks it. `next` reports progress; the task stays open.
 
 export const DIRECTIVE_INTENTS = new Set(['directive', 'go', 'build', 'fix', 'reshoot', 'shoot', 'repair'])
-export const CLOSING_INTENTS: Record<string, Task['status']> = { done: 'done', next: 'done', blocked: 'blocked' }
+export const CLOSING_INTENTS: Record<string, Task['status']> = { done: 'done', closed: 'done', blocked: 'blocked' }
 
 const TASK_COLUMNS =
   'id, title, description, owner, priority, status, dependencies, ratified, project, branch, created, updated, message_ref'
@@ -60,30 +60,71 @@ export async function openTasksFor(agent: string, exec: Executor = pool()): Prom
   return res.rows
 }
 
-const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
+// A task reference as people write it: the task id (`msg-1a2b3c4d`), a message id, or the packet's file
+// id (the uuid `bion mail poll` shows in the path), in full or as its first 8 hex digits.
+const REF_ID_RE = /\b[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\b/gi
+
+/** Tasks of `agent` (any status) that `ref` names: by task id, else by message id or packet file id. */
+async function findTasksByRef(agent: string, ref: string, exec: Executor): Promise<{ id: string; status: Task['status'] }[]> {
+  const exact = await exec.query<{ id: string; status: Task['status'] }>(
+    `SELECT id, status FROM tasks WHERE id = $1 AND owner = $2`,
+    [ref.trim(), agent],
+  )
+  if (exact.rows.length) return exact.rows
+  const ids = ref.match(REF_ID_RE)?.map((x) => x.toLowerCase()) ?? []
+  if (!ids.length) return []
+  const res = await exec.query<{ id: string; status: Task['status'] }>(
+    `SELECT t.id, t.status FROM tasks t JOIN messages m ON m.id::text = t.message_ref
+     WHERE t.owner = $1 AND EXISTS (
+       SELECT 1 FROM unnest($2::text[]) AS r(id)
+       WHERE starts_with(lower(m.id::text), r.id)
+          OR starts_with(lower(regexp_replace(m.body_path, '^.*[\\\\/]', '')), r.id))`,
+    [agent, ids],
+  )
+  return res.rows
+}
+
+export interface CloseResult {
+  /** The tasks closed or parked. */
+  closed: DirectiveTask[]
+  /** Set when the report named something but changed no task, so the miss is never silent. */
+  warning?: string
+}
 
 /**
- * An outbound done/next/blocked packet from `agent` closes or blocks its task. Which task: an explicit
- * `task` id, else every open task of the agent whose message id appears in the packet's refs, else the
- * agent's most recently touched open task. Returns the tasks changed.
+ * An outbound done/closed/blocked packet from `agent` closes or parks its task. Which task: an explicit
+ * `task` reference, else every open task the packet's refs name, else (only when the packet has no
+ * refs) the agent's most recently touched open task. `next` is a progress report and changes nothing.
  */
 export async function closeTasksForReport(
   agent: string,
   intent: string,
   opts: { task?: string; refs?: string[] } = {},
   exec: Executor = pool(),
-): Promise<DirectiveTask[]> {
+): Promise<CloseResult> {
   const status = CLOSING_INTENTS[intent]
-  if (!status) return []
+  if (!status) return { closed: [] }
   let ids: string[]
   if (opts.task) {
-    ids = [opts.task]
+    const found = await findTasksByRef(agent, opts.task, exec)
+    if (!found.length) return { closed: [], warning: `no task of ${agent} matches "${opts.task}"; nothing was closed` }
+    ids = found.map((t) => t.id)
   } else {
     const open = await openTasksFor(agent, exec)
-    if (!open.length) return []
-    const refIds = new Set((opts.refs ?? []).flatMap((r) => r.match(UUID_RE) ?? []).map((s) => s.toLowerCase()))
-    const byRef = open.filter((t) => t.message_ref && refIds.has(t.message_ref.toLowerCase()))
-    ids = (byRef.length ? byRef : [open[0]!]).map((t) => t.id)
+    if (!open.length) return { closed: [] }
+    const refs = opts.refs ?? []
+    if (refs.length) {
+      const named = new Set((await Promise.all(refs.map((r) => findTasksByRef(agent, r, exec)))).flat().map((t) => t.id))
+      ids = open.filter((t) => named.has(t.id)).map((t) => t.id)
+      if (!ids.length) {
+        return {
+          closed: [],
+          warning: `refs name no open task of ${agent}; nothing was closed (open: ${open.map((t) => t.id).join(', ')}; use --field task=<id>)`,
+        }
+      }
+    } else {
+      ids = [open[0]!.id]
+    }
   }
   const res = await exec.query<DirectiveTask>(
     `UPDATE tasks SET status = $2, updated = now()
@@ -91,5 +132,6 @@ export async function closeTasksForReport(
      RETURNING ${TASK_COLUMNS}`,
     [ids, status, agent],
   )
-  return res.rows
+  if (!res.rows.length) return { closed: [], warning: `${ids.join(', ')} was already closed; nothing changed` }
+  return { closed: res.rows }
 }

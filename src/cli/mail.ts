@@ -133,15 +133,17 @@ export async function sendMail(args: SendArgs, opts: { mailRoot?: string } = {})
   })
   if (result.deduped) return result
 
-  // Directives are tasks (§7.4): a directive-class packet queues one for its recipient; a done/next/
+  // Directives are tasks (§7.4): a directive-class packet queues one for its recipient; a done/closed/
   // blocked report from the sender closes or blocks the sender's own task.
   if (DIRECTIVE_INTENTS.has(args.intent)) {
     result.task = await createDirectiveTask(result.message, args.intent, args.note)
   }
   if (CLOSING_INTENTS[args.intent]) {
-    result.closed = await closeTasksForReport(args.from, args.intent, { task: args.fields.task, refs: args.refs })
+    const r = await closeTasksForReport(args.from, args.intent, { task: args.fields.task, refs: args.refs })
+    result.closed = r.closed
+    result.warning = r.warning
     const cur = readState(args.from)?.current_task
-    if (cur && result.closed.some((t) => t.id === cur.id)) patchState(args.from, { current_task: null })
+    if (cur && r.closed.some((t) => t.id === cur.id)) patchState(args.from, { current_task: null })
   }
   return result
 }
@@ -153,6 +155,7 @@ export async function pollMail(args: PollArgs, opts: { mailRoot?: string } = {})
   for (const c of result.consumed) {
     const t = await claimTaskForMessage(c.message.id)
     if (t) {
+      c.task = t
       patchState(args.as, {
         current_task: { id: t.id, status: t.status, message_ref: t.message_ref, since: new Date().toISOString() },
       })
@@ -181,6 +184,7 @@ export function formatPollResult(result: PollResult): string {
     const msg = parse(c.content)
     lines.push(`[consumed] ${c.path}`)
     lines.push(`  intent=${msg.intent}`)
+    if (c.task) lines.push(`  task: ${c.task.id} (${c.task.status})`)
     if (msg.refs.length) lines.push(`  refs=${msg.refs.join(',')}`)
     for (const [k, val] of Object.entries(msg.fields)) lines.push(`  field ${k}=${val}`)
     if (msg.note) lines.push(`  note: ${msg.note}`)
@@ -199,6 +203,7 @@ async function main(): Promise<void> {
     console.log(`path: ${result.path}`)
     if (result.task) console.log(`task: ${result.task.id} (${result.task.status})`)
     for (const t of result.closed ?? []) console.log(`task ${t.id} -> ${t.status}`)
+    if (result.warning) console.log(`WARNING: ${result.warning}`)
     if (result.deduped) console.log('(deduped: identical packet already existed)')
   } else if (cmd === 'poll') {
     const result = await pollMail(parsePollArgs(rest))
