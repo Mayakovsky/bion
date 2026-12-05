@@ -92,9 +92,10 @@ export interface CloseResult {
 }
 
 /**
- * An outbound done/closed/blocked packet from `agent` closes or parks its task. Which task: an explicit
- * `task` reference, else every open task the packet's refs name, else (only when the packet has no
- * refs) the agent's most recently touched open task. `next` is a progress report and changes nothing.
+ * An outbound done/closed/blocked packet from `agent` closes or parks ONE task: an explicit `task`
+ * reference, else the first ref (in order) that names an open task, else (only when the packet has no
+ * refs) the agent's most recently touched open task. Other tasks the refs name stay open (Desk, 5 Dec:
+ * a report that only cites a task must not close it). `next` is a progress report and changes nothing.
  */
 export async function closeTasksForReport(
   agent: string,
@@ -114,8 +115,12 @@ export async function closeTasksForReport(
     if (!open.length) return { closed: [] }
     const refs = opts.refs ?? []
     if (refs.length) {
-      const named = new Set((await Promise.all(refs.map((r) => findTasksByRef(agent, r, exec)))).flat().map((t) => t.id))
-      ids = open.filter((t) => named.has(t.id)).map((t) => t.id)
+      const openIds = new Set(open.map((t) => t.id))
+      ids = []
+      for (const r of refs) {
+        const hit = (await findTasksByRef(agent, r, exec)).find((t) => openIds.has(t.id))
+        if (hit) { ids = [hit.id]; break }
+      }
       if (!ids.length) {
         return {
           closed: [],
