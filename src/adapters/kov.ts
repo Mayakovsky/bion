@@ -5,9 +5,10 @@ import { BaseAdapter } from './baseAdapter.js'
  * local filesystem with NO MCP dependence in the executing lane.
  */
 export class KovAdapter extends BaseAdapter {
-  constructor(opts: { mailRoot?: string } = {}) {
+  /** `id` selects the implementer instance (`kov`, or a second one such as `kov2`); default `kov`. */
+  constructor(opts: { mailRoot?: string; id?: string } = {}) {
     super({
-      id: 'kov',
+      id: opts.id ?? 'kov',
       capabilities: ['implementer', 'terminal', 'commit'],
       wakeMode: 'auto',
       mailRoot: opts.mailRoot,

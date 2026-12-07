@@ -65,7 +65,7 @@ export interface SendArgs {
 }
 
 const SEND_USAGE =
-  'usage: bion mail send --from <kov|desktop> --to <kov|desktop> --intent <opcode> ' +
+  'usage: bion mail send --from <kov|kov2|desktop> --to <kov|kov2|desktop> --intent <opcode> ' +
   '[--refs a,b,c] [--field k=v ...] [--note "<text>"] [--thread <id>] [--type <type>] [--summary <text>] ' +
   '[--project <id>]'
 
@@ -99,14 +99,17 @@ export interface PollArgs {
 
 export function parsePollArgs(argv: string[]): PollArgs {
   const { flags } = parseMailArgv(argv)
-  if (!flags.as) throw new Error('usage: bion mail poll --as <kov|desktop>')
+  if (!flags.as) throw new Error('usage: bion mail poll --as <kov|kov2|desktop>')
   return { as: flags.as }
 }
 
+/** Implementer instances: `kov`, plus `kov2` (Desktop's FX Lab partner, migration 0014). */
+export const IMPLEMENTER_IDS = ['kov', 'kov2'] as const
+
 function adapterFor(id: string, mailRoot?: string): AgentAdapter {
-  if (id === 'kov') return new KovAdapter({ mailRoot })
+  if ((IMPLEMENTER_IDS as readonly string[]).includes(id)) return new KovAdapter({ mailRoot, id })
   if (id === 'desktop') return new DesktopAdapter({ mailRoot })
-  throw new Error(`unknown agent id "${id}" — expected kov or desktop`)
+  throw new Error(`unknown agent id "${id}" — expected ${IMPLEMENTER_IDS.join(', ')} or desktop`)
 }
 
 /**

@@ -20,7 +20,9 @@ import { closePool } from '../db/pool.js'
 // message_consumptions since day one (migrations/0002_grants.sql); no new DB role.
 
 const SEND_MAIL_INPUT = {
-  recipient: z.enum(['kov', 'desktop']).describe('Who receives this packet — almost always "kov".'),
+  recipient: z
+    .enum(['kov', 'kov2', 'desktop'])
+    .describe('Who receives this packet — "kov", or "kov2" for FX Lab work.'),
   intent: z.string().min(1).describe('One verb/opcode, e.g. "status", "review", "escalate".'),
   refs: z.array(z.string()).optional().describe('Addresses of the truth: file paths, commit SHAs, task ids, diff ranges.'),
   fields: z.record(z.string(), z.string()).optional().describe('The minimal structured data needed to act.'),
