@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest'
+import { reopenTask } from '../src/cli/task.js'
 import { randomUUID } from 'node:crypto'
 import { mkdtempSync, mkdirSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -85,6 +86,25 @@ describe('directive tasks through bion mail', () => {
     const rc = await report(mailRoot, 'closed', [`msg ${c.messageId.slice(0, 8)}`])
     expect(rc.closed?.map((t) => t.id)).toEqual([c.id])
     expect((await task(c.id))!.status).toBe('done')
+  })
+
+  it('task reopen puts a closed task back to in_progress and refuses an open one', async () => {
+    const mailRoot = mkdtempSync(join(tmpdir(), 'bion-dt-'))
+    const d = await directive(mailRoot)
+    await expect(reopenTask(d.id)).rejects.toThrow('not done or blocked')
+    await report(mailRoot, 'done', [], { task: d.id })
+    expect((await reopenTask(d.id)).status).toBe('in_progress')
+    await report(mailRoot, 'done', [], { task: d.id })
+  })
+
+  it('a done report closes only the first open task its refs name; the rest stay open', async () => {
+    const mailRoot = mkdtempSync(join(tmpdir(), 'bion-dt-'))
+    const a = await directive(mailRoot)
+    const b = await directive(mailRoot)
+    const r = await report(mailRoot, 'done', [a.fileId, b.fileId])
+    expect(r.closed?.map((t) => t.id)).toEqual([a.id])
+    expect((await task(b.id))!.status).toBe('claimed')
+    await report(mailRoot, 'done', [], { task: b.id })
   })
 
   it('warns and closes nothing when the named task or refs match nothing', async () => {

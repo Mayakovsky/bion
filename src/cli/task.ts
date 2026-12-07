@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
-import { createTask, listTasks, bindBranch, type CreateTaskInput, type ListTasksFilter } from '../core/tasks.js'
+import { createTask, listTasks, bindBranch, getTask, setTaskStatus, type CreateTaskInput, type ListTasksFilter } from '../core/tasks.js'
 import { closePool } from '../db/pool.js'
 import type { Task } from '../core/types.js'
 
@@ -92,6 +92,15 @@ export function formatTaskList(tasks: Task[]): string {
   return tasks.length ? tasks.map(formatTask).join('\n') : '(no tasks match)'
 }
 
+/** `bion task reopen <id>`: a task closed (done) or parked (blocked) by mistake goes back to in_progress. */
+export async function reopenTask(id: string): Promise<Task> {
+  if (!id) throw new Error('usage: bion task reopen <task-id>')
+  const t = await getTask(id)
+  if (!t) throw new Error(`reopen: no task "${id}"`)
+  if (t.status !== 'done' && t.status !== 'blocked') throw new Error(`reopen: ${id} is ${t.status}, not done or blocked`)
+  return (await setTaskStatus(id, 'in_progress'))!
+}
+
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2)
   if (cmd === 'create') {
@@ -105,8 +114,11 @@ async function main(): Promise<void> {
     const task = await bindBranch(id, branch)
     if (!task) throw new Error(`bind-branch: no ratified task "${id}" found (unratified or nonexistent — binding requires a ratified task)`)
     console.log(formatTask(task))
+  } else if (cmd === 'reopen') {
+    const task = await reopenTask(rest[0] ?? '')
+    console.log(formatTask(task))
   } else {
-    throw new Error('usage: bion task <create|list|bind-branch> ...')
+    throw new Error('usage: bion task <create|list|bind-branch|reopen> ...')
   }
 }
 
