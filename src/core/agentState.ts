@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { repoPath } from '../paths.js'
@@ -72,8 +72,29 @@ export function writeStateFile(s: AgentStateFile, root?: string): string {
   mkdirSync(dirname(p), { recursive: true })
   const tmp = `${p}.${randomUUID()}.tmp`
   writeFileSync(tmp, JSON.stringify(s, null, 2) + '\n', 'utf8')
-  renameSync(tmp, p)
+  try {
+    renameRetry(tmp, p)
+  } catch (err) {
+    rmSync(tmp, { force: true }) // never leave the temp file behind (FX Lab R2: 18 kov.json.*.tmp had piled up)
+    throw err
+  }
   return p
+}
+
+/** On Windows a rename onto a file that another process is renaming or has open fails with EPERM/EBUSY/EACCES. Claude Code
+ *  fires several hooks at once (parallel tool calls), each one a `bion state` process writing the same <agent>.json, so this
+ *  happens in normal use. Retry briefly, as graceful-fs does; the last writer wins, which is what the state file wants. */
+function renameRetry(from: string, to: string, tries = 40): void {
+  for (let i = 0; ; i++) {
+    try {
+      renameSync(from, to)
+      return
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (i >= tries || !(code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) throw err
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 + Math.floor(Math.random() * 20))
+    }
+  }
 }
 
 export function blankState(agent: string, now: string): AgentStateFile {
