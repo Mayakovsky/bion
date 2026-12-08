@@ -7,7 +7,7 @@ import { query, pool, readState, setState } from '../src/index.js'
 import { isAsleep, patchState, setSleepFlag } from '../src/core/agentState.js'
 import { deskFor, firstNotice, lastAssistantText, shortNote, unreadInjection } from '../src/core/hookPackets.js'
 import { agentFromCwdTree, resolveAgent } from '../src/cli/hookInput.js'
-import { createWakeState, wakeCommand, wakeTick } from '../src/daemon/wake.js'
+import { createWakeState, wakeCommand, wakeEnv, wakeTick } from '../src/daemon/wake.js'
 import { agentStatusRows } from '../src/core/agentStatusView.js'
 
 // Comms hardening (BION-COMMS-HARDENING-KOV-directive.md, 8 Dec 2026): hook packets, agent identity, the sleep flag, the daemon wake, agent_status.
@@ -230,9 +230,10 @@ describe('daemon wake (H5)', () => {
   it('the wake command resumes the agent\'s own session in its start folder, in the configured permission mode', () => {
     const d = tmp('bion-cwd-')
     const st = { agent: 'kov', session_id: 'abc', session_cwd: d, cwd: 'C:/nowhere-x' } as any
-    expect(wakeCommand(st, {})).toEqual({ cmd: 'claude', args: ['--resume', 'abc', '-p', 'bion: poll mail and act. You are kov: run `bion mail poll --as kov`, act on each packet, and report to Desktop with `bion mail send --from kov`.', '--permission-mode', 'default', '--allowedTools', 'Bash(bion:*)', 'Read', 'Edit(./**)', 'Write(./**)'], cwd: d })
+    expect(wakeCommand(st, {})).toEqual({ cmd: 'claude', args: ['--resume', 'abc', '-p', 'bion: poll mail and act. You are kov: run `bion mail poll --as kov`, act on each packet, and report to Desktop with `bion mail send --from kov`.', '--permission-mode', 'default', '--allowedTools', 'Bash(bion:*)', 'PowerShell(bion:*)', 'Read', 'Edit(./**)'], cwd: d })
     expect(wakeCommand({ agent: 'kov2', session_id: null, cwd: d } as any, { BION_WAKE_PERMISSION_MODE: 'acceptEdits', BION_WAKE_ALLOWED_TOOLS: 'Bash(bion:*), Read' }).args).toEqual(['-p', 'bion: poll mail and act. You are kov2: run `bion mail poll --as kov2`, act on each packet, and report to Desktop with `bion mail send --from kov2`.', '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(bion:*)', 'Read'])
     expect(wakeCommand(st, {}).args).not.toContain('bypassPermissions')
+    expect(wakeEnv('kov2', { PATH: 'p', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'x', CLAUDE_CODE_CHILD_SESSION: '1', CLAUDE_CODE_MESSAGING_SOCKET: 's', CLAUDE_EFFORT: 'high' })).toEqual({ PATH: 'p', CLAUDE_EFFORT: 'high', BION_AGENT: 'kov2' })
   })
 })
 
