@@ -10,8 +10,15 @@ import type { Executor } from '../db/pool.js'
 // an open task) is woken: `claude --resume <its session> -p "bion: poll mail and act"` in the folder its session started in. One
 // `agent.wake` event and a status packet to its Desktop per wake. At most 3 wakes per agent per hour (then one `blocked` packet
 // "wake cap hit"), never while it is working, never while a wake it started is still running, never with the sleep flag set.
+// The woken session runs in the normal permission mode with WAKE_ALLOWED_TOOLS only (Desk, 8 Dec 2026).
 
 export const WAKE_PROMPT = 'bion: poll mail and act'
+/** The wake prompt names the agent and its poll command, so a session that starts without context still knows who it is. */
+export function wakePrompt(agent: string): string {
+  return `${WAKE_PROMPT}. You are ${agent}: run \`bion mail poll --as ${agent}\`, act on each packet, and report to Desktop with \`bion mail send --from ${agent}\`.`
+}
+/** What a woken session may do without a person: the bion CLI, and read, edit and write files in the folder it runs in. */
+export const WAKE_ALLOWED_TOOLS = ['Bash(bion:*)', 'Read', 'Edit(./**)', 'Write(./**)']
 
 export interface WakeOptions {
   agents?: string[]
@@ -47,16 +54,18 @@ export interface WakeDecision {
 }
 
 /** The command a wake runs: resume the agent's own session when it is known, otherwise the folder's latest one. */
-export function wakeCommand(st: AgentStateFile, env: NodeJS.ProcessEnv = process.env): { cmd: string; args: string[]; cwd: string | undefined } {
-  const mode = env.BION_WAKE_PERMISSION_MODE?.trim() || 'bypassPermissions' // the mode the interactive implementer sessions run in
+export function wakeCommand(st: AgentStateFile, env: NodeJS.ProcessEnv = process.env, agent = st.agent ?? 'kov'): { cmd: string; args: string[]; cwd: string | undefined } {
+  // Desk decision (8 Dec 2026): normal permission mode plus an allowlist, never bypass. In a -p session anything not allowed is refused, not asked.
+  const mode = env.BION_WAKE_PERMISSION_MODE?.trim() || 'default'
+  const allowed = env.BION_WAKE_ALLOWED_TOOLS?.trim() ? env.BION_WAKE_ALLOWED_TOOLS.split(',').map((t) => t.trim()).filter(Boolean) : WAKE_ALLOWED_TOOLS
   const resume = st.session_id ? ['--resume', st.session_id] : ['--continue']
   const cwd = [st.session_cwd, st.cwd].find((d): d is string => !!d && existsSync(d))
-  return { cmd: env.BION_CLAUDE_BIN?.trim() || 'claude', args: [...resume, '-p', WAKE_PROMPT, '--permission-mode', mode], cwd }
+  return { cmd: env.BION_CLAUDE_BIN?.trim() || 'claude', args: [...resume, '-p', wakePrompt(agent), '--permission-mode', mode, '--allowedTools', ...allowed], cwd }
 }
 
 function defaultSpawn(agent: string, st: AgentStateFile): ChildProcess {
-  const w = wakeCommand(st)
-  return spawn(w.cmd, w.args, { cwd: w.cwd, env: { ...process.env, BION_AGENT: agent }, stdio: 'ignore', windowsHide: true, shell: process.platform === 'win32' })
+  const w = wakeCommand(st, process.env, agent)
+  return spawn(w.cmd, w.args, { cwd: w.cwd, env: { ...process.env, BION_AGENT: agent }, stdio: 'ignore', windowsHide: true }) // no shell: the tool patterns hold ( ) and *, which cmd.exe would mangle
 }
 
 async function defaultSend(agent: string, intent: string, note: string, fields: Record<string, string>): Promise<void> {
