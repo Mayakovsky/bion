@@ -78,7 +78,7 @@ function defaultSpawn(agent: string, st: AgentStateFile): ChildProcess {
 
 async function defaultSend(agent: string, intent: string, note: string, fields: Record<string, string>): Promise<void> {
   const { sendMail } = await import('../cli/mail.js')
-  await sendMail({ from: agent, to: deskFor(agent), intent, refs: [], fields, note })
+  await sendMail({ from: agent, to: deskFor(agent), intent, refs: [], fields: { ...fields, at: new Date().toISOString() }, note }) // `at`: an identical packet would be dropped as a duplicate
 }
 
 async function openTask(agent: string, exec: Executor | undefined): Promise<string | null> {

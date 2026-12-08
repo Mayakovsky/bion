@@ -125,6 +125,17 @@ describe('sleep flag and hook packets through the real mail path', () => {
     expect(body).toContain(msg.slice(0, 60))
   })
 
+  it('hook session-end twice with the same reason sends two packets (an identical packet would be dropped as a duplicate)', async () => {
+    const { runHook } = await import('../src/cli/hook.js')
+    const count = async () => Number((await query<{ n: string }>(`SELECT count(*) AS n FROM messages WHERE sender = 'kov' AND recipient = 'desktop'`)).rows[0]!.n)
+    const before = await count()
+    await runHook('session-end', 'kov', { reason: 'other', session_id: 'se1', cwd: stateRoot })
+    await new Promise((r) => setTimeout(r, 5))
+    await runHook('session-end', 'kov', { reason: 'other', session_id: 'se1', cwd: stateRoot })
+    expect((await count()) - before).toBe(2)
+    expect(readState('kov')!.state).toBe('down')
+  })
+
   it('hook session-start: state up, session folder kept, unread injected as additionalContext', async () => {
     const { runHook } = await import('../src/cli/hook.js')
     drop(mailRoot, 'kov')

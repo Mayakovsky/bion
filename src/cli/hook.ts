@@ -20,7 +20,8 @@ const EVENTS = ['session-start', 'prompt', 'notify', 'stop', 'stop-failure', 'se
 type HookEvent = (typeof EVENTS)[number]
 
 async function status(agent: string, note: string, extra: Record<string, string> = {}): Promise<boolean> {
-  const r = await sendMail({ from: agent, to: deskFor(agent), intent: 'status', refs: [], fields: { ...statusFields(agent), ...extra }, note: shortNote(note) || 'status' })
+  // `at` makes each packet unique: Bion drops a packet identical to an earlier one, and "session ended: other" repeats word for word
+  const r = await sendMail({ from: agent, to: deskFor(agent), intent: 'status', refs: [], fields: { ...statusFields(agent), ...extra, at: new Date().toISOString() }, note: shortNote(note) || 'status' })
   return !!r.message?.id
 }
 
