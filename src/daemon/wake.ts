@@ -7,7 +7,7 @@ import type { Executor } from '../db/pool.js'
 
 // Comms hardening H5 (C2, BION-COMMS-HARDENING-KOV-directive.md): the daemon's backstop for a silent implementer. Each tick, an agent
 // that has been idle, down, waiting or waiting-mail for over 10 minutes while it has unread mail (or, unless it is inside a mail wait,
-// an open task) is woken: `claude --resume <its session> -p "bion: poll mail and act"` in the folder its session started in. One
+// an open task) is woken: `claude --resume <its session> -p "bion: poll mail and act. You are <agent> ..." --permission-mode default --allowedTools <bion, Read, Edit, Write>` (a fresh session when none is known) in the folder its session started in. One
 // `agent.wake` event and a status packet to its Desktop per wake. At most 3 wakes per agent per hour (then one `blocked` packet
 // "wake cap hit"), never while it is working, never while a wake it started is still running, never with the sleep flag set.
 // The woken session runs in the normal permission mode with WAKE_ALLOWED_TOOLS only (Desk, 8 Dec 2026).
@@ -53,12 +53,12 @@ export interface WakeDecision {
   why: string
 }
 
-/** The command a wake runs: resume the agent's own session when it is known, otherwise the folder's latest one. */
+/** The command a wake runs: resume the agent's own session when it is known, otherwise a fresh session. */
 export function wakeCommand(st: AgentStateFile, env: NodeJS.ProcessEnv = process.env, agent = st.agent ?? 'kov'): { cmd: string; args: string[]; cwd: string | undefined } {
   // Desk decision (8 Dec 2026): normal permission mode plus an allowlist, never bypass. In a -p session anything not allowed is refused, not asked.
   const mode = env.BION_WAKE_PERMISSION_MODE?.trim() || 'default'
   const allowed = env.BION_WAKE_ALLOWED_TOOLS?.trim() ? env.BION_WAKE_ALLOWED_TOOLS.split(',').map((t) => t.trim()).filter(Boolean) : WAKE_ALLOWED_TOOLS
-  const resume = st.session_id ? ['--resume', st.session_id] : ['--continue']
+  const resume = st.session_id ? ['--resume', st.session_id] : [] // no known session: a fresh one (the prompt says who it is), never another conversation in the folder
   const cwd = [st.session_cwd, st.cwd].find((d): d is string => !!d && existsSync(d))
   return { cmd: env.BION_CLAUDE_BIN?.trim() || 'claude', args: [...resume, '-p', wakePrompt(agent), '--permission-mode', mode, '--allowedTools', ...allowed], cwd }
 }
