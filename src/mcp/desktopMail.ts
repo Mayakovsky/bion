@@ -5,7 +5,8 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
 import { sendMail, pollMail, formatPollResult, DESKTOP_IDS } from '../cli/mail.js'
 import { isValidProjectName, RESERVED_BOX_NAMES } from '../mailbox/mailbox.js'
-import { closePool } from '../db/pool.js'
+import { closePool, pool } from '../db/pool.js'
+import { agentStatusRows, formatAgentStatus } from '../core/agentStatusView.js'
 
 // Desktop mail MCP server. Desktop's own general-purpose `bion-postgres`
 // connector is read-only at the client/tool level (confirmed empirically — it refuses non-SELECT
@@ -111,6 +112,22 @@ export function createDesktopMailServer(opts: { identity?: string } = {}): McpSe
         return { content: [{ type: 'text', text: formatPollResult(result) }] }
       } catch (err) {
         return { isError: true, content: [{ type: 'text', text: `poll_mail failed: ${(err as Error).message}` }] }
+      }
+    },
+  )
+
+  server.registerTool(
+    'agent_status',
+    {
+      title: 'Agent status',
+      description:
+        'Every agent (kov, kov2, desktop, desktop2): state and since, unread packets, current task, last packet in and out, last daemon wake, sleep flag, and a FAULT when it has been quiet over 10 min with mail unread.',
+    },
+    async () => {
+      try {
+        return { content: [{ type: 'text', text: formatAgentStatus(await agentStatusRows(pool())) }] }
+      } catch (err) {
+        return { isError: true, content: [{ type: 'text', text: `agent_status failed: ${(err as Error).message}` }] }
       }
     },
   )

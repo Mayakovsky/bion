@@ -8,6 +8,7 @@ set "F="
 for %%V in (mail state gate status task cost) do if /I "%VERB%"=="%%V" set "F=%%V"
 if /I "%VERB%"=="auto-report" set "F=autoReport"
 if /I "%VERB%"=="check-heartbeat" set "F=checkHeartbeat"
+if /I "%VERB%"=="hook" set "F=hook"
 if "%F%"=="" (echo bion: unknown verb '%VERB%' 1>&2 & exit /b 2)
 shift
 set "ARGS="

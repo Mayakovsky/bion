@@ -4,7 +4,7 @@ import { drainOutbox, reconcile, notifyDurably } from '../db/outbox.js'
 import { recordEvent } from '../core/events.js'
 import { reactiveMode } from '../loop/reactive.js'
 import { autoModeSetting } from '../auto/autoMode.js'
-import { closePool, isConnectionError } from '../db/pool.js'
+import { closePool, isConnectionError, pool } from '../db/pool.js'
 import { pollGit, createGitPollState, type RepoRef } from '../watchers/gitWatcher.js'
 import { pollTests, createTestPollState } from '../watchers/testWatcher.js'
 import { pollCI, createCIPollState } from '../watchers/ciWatcher.js'
@@ -16,6 +16,7 @@ import { acquireLock, releaseLock, pidfilePath } from './lock.js'
 import { heartbeatPath, writeHeartbeat, type Heartbeat } from './heartbeat.js'
 import { env } from '../env.js'
 import { createKovWatchState, kovWatchTick, type KovWatchOptions } from './kovWatch.js'
+import { createWakeState, wakeTick, type WakeOptions } from './wake.js'
 
 // Persistent daemon — makes Bion a live process so the outbox, watchers, and (later)
 // the Auto Mode loop actually run. Local-while-machine-is-up is the accepted posture; the
@@ -51,6 +52,8 @@ export interface DaemonOptions {
   /** Kov watch (kovWatch.ts): the kov-collector's timer fallback + the session-log second opinion on
    *  Kov's hook state. Off unless given (tests); the real daemon passes {}. */
   kovWatch?: KovWatchOptions
+  /** Comms hardening H5 (wake.ts): wake a silent implementer. Off unless given (tests); the real daemon passes {}. */
+  wake?: WakeOptions
   /** Extension hook (Auto Mode / usage checks are wired in here in E3). */
   onTick?: (tick: number) => Promise<void>
 }
@@ -63,6 +66,7 @@ const gitPollState = createGitPollState()
 const testPollState = createTestPollState()
 const ciPollState = createCIPollState()
 const kovWatchState = createKovWatchState()
+const wakeState = createWakeState()
 function watchedRepos(): RepoRef[] {
   return discoverRepos(env.devRoot)
 }
@@ -94,6 +98,13 @@ export async function tick(n: number, opts: DaemonOptions = {}): Promise<Heartbe
       await kovWatchTick(kovWatchState, opts.kovWatch)
     } catch (err) {
       console.error('[daemon] kov watch failed (tick unaffected):', (err as Error).message)
+    }
+  }
+  if (opts.wake) {
+    try {
+      for (const d of await wakeTick(wakeState, { exec: pool(), ...opts.wake })) if (d.action !== 'skip') console.log(`[daemon] wake ${d.agent}: ${d.action} (${d.why})`)
+    } catch (err) {
+      console.error('[daemon] wake check failed (tick unaffected):', (err as Error).message)
     }
   }
   if (opts.onTick) await opts.onTick(n)
@@ -235,7 +246,7 @@ console.log('[daemon] module loaded, isMain=', isMain) // startup trace
 if (isMain) {
   // Real daemon: each tick also runs usage check + one Auto Mode step (default shadow: logs, no dispatch).
   const { autoTick } = await import('../auto/autoMode.js')
-  runDaemon({ kovWatch: {}, onTick: () => autoTick({}) }).catch((err) => {
+  runDaemon({ kovWatch: {}, wake: {}, onTick: () => autoTick({}) }).catch((err) => {
     console.error('[daemon] fatal:', err)
     process.exit(1)
   })

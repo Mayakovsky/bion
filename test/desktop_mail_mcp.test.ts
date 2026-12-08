@@ -40,10 +40,10 @@ describe('desktop mail MCP server', () => {
     else process.env.BION_MAIL_ROOT = origMailRoot
   })
 
-  it('lists exactly the two tools, nothing more', async () => {
+  it('lists exactly the three tools, nothing more', async () => {
     const { client } = await connectedClient()
     const { tools } = await client.listTools()
-    expect(tools.map((t) => t.name).sort()).toEqual(['poll_mail', 'send_mail'])
+    expect(tools.map((t) => t.name).sort()).toEqual(['agent_status', 'poll_mail', 'send_mail'])
   })
 
   it('send_mail -> poll_mail round-trips a real packet through the MCP boundary', async () => {
