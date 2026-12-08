@@ -17,8 +17,8 @@ export const WAKE_PROMPT = 'bion: poll mail and act'
 export function wakePrompt(agent: string): string {
   return `${WAKE_PROMPT}. You are ${agent}: run \`bion mail poll --as ${agent}\`, act on each packet, and report to Desktop with \`bion mail send --from ${agent}\`.`
 }
-/** What a woken session may do without a person: the bion CLI, and read, edit and write files in the folder it runs in. */
-export const WAKE_ALLOWED_TOOLS = ['Bash(bion:*)', 'Read', 'Edit(./**)', 'Write(./**)']
+/** What a woken session may do without a person: the bion CLI (from either shell), and read and edit (incl. write) files in the folder it runs in. */
+export const WAKE_ALLOWED_TOOLS = ['Bash(bion:*)', 'PowerShell(bion:*)', 'Read', 'Edit(./**)'] // Edit rules cover every file-writing tool (a Write(...) rule is ignored)
 
 export interface WakeOptions {
   agents?: string[]
@@ -63,9 +63,17 @@ export function wakeCommand(st: AgentStateFile, env: NodeJS.ProcessEnv = process
   return { cmd: env.BION_CLAUDE_BIN?.trim() || 'claude', args: [...resume, '-p', wakePrompt(agent), '--permission-mode', mode, '--allowedTools', ...allowed], cwd }
 }
 
+/** The environment of a wake: the daemon's own, minus any Claude Code session it was started from (a wake is a standalone session), plus BION_AGENT. */
+export function wakeEnv(agent: string, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {}
+  for (const [k, v] of Object.entries(env)) if (!/^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_(SESSION|CHILD|MESSAGING|SSE_PORT|ENTRYPOINT|EXECPATH))/.test(k)) out[k] = v
+  out.BION_AGENT = agent
+  return out
+}
+
 function defaultSpawn(agent: string, st: AgentStateFile): ChildProcess {
   const w = wakeCommand(st, process.env, agent)
-  return spawn(w.cmd, w.args, { cwd: w.cwd, env: { ...process.env, BION_AGENT: agent }, stdio: 'ignore', windowsHide: true }) // no shell: the tool patterns hold ( ) and *, which cmd.exe would mangle
+  return spawn(w.cmd, w.args, { cwd: w.cwd, env: wakeEnv(agent), stdio: 'ignore', windowsHide: true }) // no shell: the tool patterns hold ( ) and *, which cmd.exe would mangle
 }
 
 async function defaultSend(agent: string, intent: string, note: string, fields: Record<string, string>): Promise<void> {
