@@ -3,9 +3,10 @@ import { resolve } from 'node:path'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod'
-import { sendMail, pollMail, formatPollResult } from '../cli/mail.js'
+import { sendMail, pollMail, formatPollResult, DESKTOP_IDS } from '../cli/mail.js'
 import { isValidProjectName, RESERVED_BOX_NAMES } from '../mailbox/mailbox.js'
-import { closePool } from '../db/pool.js'
+import { closePool, pool } from '../db/pool.js'
+import { agentStatusRows, formatAgentStatus } from '../core/agentStatusView.js'
 
 // Desktop mail MCP server. Desktop's own general-purpose `bion-postgres`
 // connector is read-only at the client/tool level (confirmed empirically — it refuses non-SELECT
@@ -20,7 +21,9 @@ import { closePool } from '../db/pool.js'
 // message_consumptions since day one (migrations/0002_grants.sql); no new DB role.
 
 const SEND_MAIL_INPUT = {
-  recipient: z.enum(['kov', 'desktop']).describe('Who receives this packet — almost always "kov".'),
+  recipient: z
+    .enum(['kov', 'kov2', 'desktop', 'desktop2'])
+    .describe('Who receives this packet — "kov", or "kov2" for FX Lab work.'),
   intent: z.string().min(1).describe('One verb/opcode, e.g. "status", "review", "escalate".'),
   refs: z.array(z.string()).optional().describe('Addresses of the truth: file paths, commit SHAs, task ids, diff ranges.'),
   fields: z.record(z.string(), z.string()).optional().describe('The minimal structured data needed to act.'),
@@ -36,15 +39,24 @@ const SEND_MAIL_INPUT = {
     ),
 }
 
-export function createDesktopMailServer(): McpServer {
-  const server = new McpServer({ name: 'bion-desktop-mail', version: '1.0.0' })
+/** Which Desktop this server process acts as. One stdio process serves every conversation of the client that launched
+ *  it, and MCP carries no conversation id, so the identity is per PROCESS: `BION_AGENT` in the server's environment
+ *  (`desktop` or `desktop2`). Unset or anything else = plain `desktop`, so an unconfigured server behaves exactly as before. */
+export function desktopIdentity(env: NodeJS.ProcessEnv = process.env): string {
+  const v = env.BION_AGENT?.trim()
+  return v && (DESKTOP_IDS as readonly string[]).includes(v) ? v : 'desktop'
+}
+
+export function createDesktopMailServer(opts: { identity?: string } = {}): McpServer {
+  const me = opts.identity ?? desktopIdentity()
+  const server = new McpServer({ name: me === 'desktop' ? 'bion-desktop-mail' : `bion-${me}-mail`, version: '1.1.0' })
 
   server.registerTool(
     'send_mail',
     {
       title: 'Send mail',
       description:
-        'Send a Comms Protocol v1 packet through Bion\'s mailbox. Sender is always "desktop" — this server only ever acts as Desktop.',
+        `Send a Comms Protocol v1 packet through Bion's mailbox. The sender is always "${me}" (this server's Desktop identity).`,
       inputSchema: SEND_MAIL_INPUT,
     },
     async (args) => {
@@ -61,7 +73,7 @@ export function createDesktopMailServer(): McpServer {
           }
         }
         const result = await sendMail({
-          from: 'desktop',
+          from: me,
           to: args.recipient,
           intent: args.intent,
           refs: args.refs ?? [],
@@ -92,14 +104,30 @@ export function createDesktopMailServer(): McpServer {
     {
       title: 'Poll mail',
       description:
-        "Consume Desktop's unread mailbox. Only DB-corroborated packets are consumed and moved to read/; unmatched/forged files are flagged, not trusted.",
+        `Consume the unread mailbox of "${me}" (this server's Desktop identity). Only DB-corroborated packets are consumed and moved to read/; unmatched/forged files are flagged, not trusted.`,
     },
     async () => {
       try {
-        const result = await pollMail({ as: 'desktop' })
+        const result = await pollMail({ as: me })
         return { content: [{ type: 'text', text: formatPollResult(result) }] }
       } catch (err) {
         return { isError: true, content: [{ type: 'text', text: `poll_mail failed: ${(err as Error).message}` }] }
+      }
+    },
+  )
+
+  server.registerTool(
+    'agent_status',
+    {
+      title: 'Agent status',
+      description:
+        'Every agent (kov, kov2, desktop, desktop2): state and since, unread packets, current task, last packet in and out, last daemon wake, sleep flag, and a FAULT when it has been quiet over 10 min with mail unread.',
+    },
+    async () => {
+      try {
+        return { content: [{ type: 'text', text: formatAgentStatus(await agentStatusRows(pool())) }] }
+      } catch (err) {
+        return { isError: true, content: [{ type: 'text', text: `agent_status failed: ${(err as Error).message}` }] }
       }
     },
   )

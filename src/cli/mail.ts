@@ -7,7 +7,7 @@ import { DesktopAdapter } from '../adapters/desktop.js'
 import { isValidProjectName, RESERVED_BOX_NAMES } from '../mailbox/mailbox.js'
 import type { AgentAdapter, DispatchResult, PollResult } from '../adapters/types.js'
 import { claimTaskForMessage, closeTasksForReport, createDirectiveTask, DIRECTIVE_INTENTS, CLOSING_INTENTS } from '../core/directiveTasks.js'
-import { patchState, readState, unreadCount } from '../core/agentState.js'
+import { clearSleepFlag, patchState, readState, setSleepFlag, unreadCount } from '../core/agentState.js'
 import { waitForMail } from '../core/gate.js'
 import { pool } from '../db/pool.js'
 
@@ -65,7 +65,7 @@ export interface SendArgs {
 }
 
 const SEND_USAGE =
-  'usage: bion mail send --from <kov|desktop> --to <kov|desktop> --intent <opcode> ' +
+  'usage: bion mail send --from <kov|kov2|desktop|desktop2> --to <kov|kov2|desktop|desktop2> --intent <opcode> ' +
   '[--refs a,b,c] [--field k=v ...] [--note "<text>"] [--thread <id>] [--type <type>] [--summary <text>] ' +
   '[--project <id>]'
 
@@ -99,14 +99,19 @@ export interface PollArgs {
 
 export function parsePollArgs(argv: string[]): PollArgs {
   const { flags } = parseMailArgv(argv)
-  if (!flags.as) throw new Error('usage: bion mail poll --as <kov|desktop>')
+  if (!flags.as) throw new Error('usage: bion mail poll --as <kov|kov2|desktop|desktop2>')
   return { as: flags.as }
 }
 
+/** Implementer instances: `kov`, plus `kov2` (Desktop's FX Lab partner, migration 0014). */
+export const IMPLEMENTER_IDS = ['kov', 'kov2'] as const
+/** Desktop identities: `desktop` (the final10 loop), plus `desktop2` (the FX Lab conversation, migration 0015). */
+export const DESKTOP_IDS = ['desktop', 'desktop2'] as const
+
 function adapterFor(id: string, mailRoot?: string): AgentAdapter {
-  if (id === 'kov') return new KovAdapter({ mailRoot })
-  if (id === 'desktop') return new DesktopAdapter({ mailRoot })
-  throw new Error(`unknown agent id "${id}" — expected kov or desktop`)
+  if ((IMPLEMENTER_IDS as readonly string[]).includes(id)) return new KovAdapter({ mailRoot, id })
+  if ((DESKTOP_IDS as readonly string[]).includes(id)) return new DesktopAdapter({ mailRoot, id })
+  throw new Error(`unknown agent id "${id}" — expected one of ${[...IMPLEMENTER_IDS, ...DESKTOP_IDS].join(', ')}`)
 }
 
 /**
@@ -132,6 +137,13 @@ export async function sendMail(args: SendArgs, opts: { mailRoot?: string } = {})
     project: args.project,
   })
   if (result.deduped) return result
+
+  // Comms hardening H1: a `sleep` packet from a Desktop identity lets the implementer stop (gate) and keeps the daemon from waking it;
+  // any other packet to it ends the sleep.
+  if ((IMPLEMENTER_IDS as readonly string[]).includes(args.to)) {
+    if (args.intent === 'sleep' && (DESKTOP_IDS as readonly string[]).includes(args.from)) setSleepFlag(args.to, `sleep from ${args.from}: ${args.note ?? ''}`.trim())
+    else clearSleepFlag(args.to)
+  }
 
   // Directives are tasks (§7.4): a directive-class packet queues one for its recipient; a done/closed/
   // blocked report from the sender closes or blocks the sender's own task.
@@ -211,7 +223,7 @@ async function main(): Promise<void> {
   } else if (cmd === 'wait') {
     const w = parseWaitArgs(rest)
     const r = await waitForMail(w.agent, w.max, { exec: pool() })
-    console.log(r.timedOut ? `(no mail after ${w.max}s)` : `mail: ${r.ids.join(' ')}`)
+    console.log(r.timedOut ? `(no mail after ${w.max}s): run the wait again` : `mail: ${r.ids.join(' ')} — poll (bion mail poll --as ${w.agent}) and act now`)
   } else {
     throw new Error('usage: bion mail <send|poll|wait> ...')
   }

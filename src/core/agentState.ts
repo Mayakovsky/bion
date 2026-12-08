@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { repoPath } from '../paths.js'
@@ -47,6 +47,10 @@ export interface AgentStateFile {
   gate_hits: number
   /** Set while a DB failure has been logged, so it is logged once, not on every hook. */
   db_error_logged: boolean
+  /** Comms hardening H5: the cwd the session started in (SessionStart), where `claude --resume` finds it. */
+  session_cwd?: string | null
+  /** Comms hardening H1: when the last `bion mail wait` returned (the gate's idle loop needs one between stops). */
+  last_wait_at?: string | null
 }
 
 export function stateDir(root?: string): string {
@@ -55,6 +59,32 @@ export function stateDir(root?: string): string {
 
 export function statePath(agent: string, root?: string): string {
   return join(stateDir(root), `${agent}.json`)
+}
+
+// ── Comms hardening: the sleep flag ───────────────────────────────────────────────────────────────
+// `.bion/state/<agent>.sleep` exists only after a `sleep` packet from a Desktop identity; any other packet to the agent removes it.
+// While it is set the Stop gate lets the agent stop (state down) and the daemon never wakes it.
+
+export function sleepFlagPath(agent: string, root?: string): string {
+  return join(stateDir(root), `${agent}.sleep`)
+}
+
+export function isAsleep(agent: string, root?: string): boolean {
+  return existsSync(sleepFlagPath(agent, root))
+}
+
+export function setSleepFlag(agent: string, why: string, root?: string): void {
+  const p = sleepFlagPath(agent, root)
+  mkdirSync(dirname(p), { recursive: true })
+  writeFileSync(p, `${new Date().toISOString()} ${why}
+`, 'utf8')
+}
+
+export function clearSleepFlag(agent: string, root?: string): boolean {
+  const p = sleepFlagPath(agent, root)
+  if (!existsSync(p)) return false
+  rmSync(p, { force: true })
+  return true
 }
 
 export function readState(agent: string, root?: string): AgentStateFile | null {
@@ -72,8 +102,29 @@ export function writeStateFile(s: AgentStateFile, root?: string): string {
   mkdirSync(dirname(p), { recursive: true })
   const tmp = `${p}.${randomUUID()}.tmp`
   writeFileSync(tmp, JSON.stringify(s, null, 2) + '\n', 'utf8')
-  renameSync(tmp, p)
+  try {
+    renameRetry(tmp, p)
+  } catch (err) {
+    rmSync(tmp, { force: true }) // never leave the temp file behind (FX Lab R2: 18 kov.json.*.tmp had piled up)
+    throw err
+  }
   return p
+}
+
+/** On Windows a rename onto a file that another process is renaming or has open fails with EPERM/EBUSY/EACCES. Claude Code
+ *  fires several hooks at once (parallel tool calls), each one a `bion state` process writing the same <agent>.json, so this
+ *  happens in normal use. Retry briefly, as graceful-fs does; the last writer wins, which is what the state file wants. */
+function renameRetry(from: string, to: string, tries = 40): void {
+  for (let i = 0; ; i++) {
+    try {
+      renameSync(from, to)
+      return
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (i >= tries || !(code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) throw err
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5 + Math.floor(Math.random() * 20))
+    }
+  }
 }
 
 export function blankState(agent: string, now: string): AgentStateFile {

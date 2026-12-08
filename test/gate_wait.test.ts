@@ -4,6 +4,8 @@ import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gate, waitForMail, setState, readState, query, pool, REASON_UNREAD, REASON_REPORT } from '../src/index.js'
+import { reasonWait, WAIT_SPIN_LIMIT } from '../src/core/gate.js'
+import { setSleepFlag, isAsleep } from '../src/core/agentState.js'
 
 // §7.2 the Stop gate and the cheap wait.
 
@@ -43,34 +45,80 @@ describe('bion gate', () => {
       [agent, `sha-${randomUUID()}`],
     )
     const d2 = await gate(agent, {}, { stateRoot, mailRoot, exec: pool() })
-    expect(d2.reason).toBeNull()
-    expect(readState(agent, stateRoot)!.state).toBe('idle')
+    expect(d2.reason).toBe(reasonWait(agent)) // H1: reported, nothing else pending: wait for mail, never a plain stop
   })
 
-  it('nothing pending: allows the stop and writes idle', async () => {
+  it('H1: nothing pending never stops: the reason is the mail wait (block shape)', async () => {
     const { stateRoot, mailRoot, agent } = dirs()
     const d = await gate(agent, { session_id: 's9' }, { stateRoot, mailRoot, exec: pool() })
-    expect(d.reason).toBeNull()
-    expect(d.output).toEqual({})
-    const s = readState(agent, stateRoot)!
-    expect(s.state).toBe('idle')
-    expect(s.session_id).toBe('s9')
+    expect(d.reason).toBe(reasonWait(agent))
+    expect(d.reason).toBe(`run: bion mail wait ${agent} --max 540, then poll`)
+    expect(d.output).toEqual({ continue: true, decision: 'block', reason: reasonWait(agent) })
   })
 
-  it('loop guard: the same reason twice in a row while already continuing lets the agent stop', async () => {
+  it('H1 spin guard: stops without a mail wait between them add up; after the limit the agent may stop (idle); a wait resets the count', async () => {
+    const { stateRoot, mailRoot, agent } = dirs()
+    for (let i = 0; i < WAIT_SPIN_LIMIT; i++) expect((await gate(agent, { stop_hook_active: i > 0 }, { stateRoot, mailRoot })).reason).toBe(reasonWait(agent))
+    const last = await gate(agent, { stop_hook_active: true }, { stateRoot, mailRoot })
+    expect(last.reason).toBeNull()
+    expect(last.note).toMatch(/spin guard/)
+    expect(readState(agent, stateRoot)!.state).toBe('idle')
+    for (let i = 0; i < WAIT_SPIN_LIMIT; i++) await gate(agent, { stop_hook_active: true }, { stateRoot, mailRoot })
+    await waitForMail(agent, 1, { stateRoot, mailRoot, pollMs: 100 }) // the idle loop: a wait that timed out
+    expect((await gate(agent, { stop_hook_active: true }, { stateRoot, mailRoot })).reason).toBe(reasonWait(agent))
+  })
+
+  it('H1 sleep flag: the gate allows the stop and writes down; unread mail still wins', async () => {
+    const { stateRoot, mailRoot, agent } = dirs()
+    setSleepFlag(agent, 'test', stateRoot)
+    const d = await gate(agent, {}, { stateRoot, mailRoot })
+    expect(d.reason).toBeNull()
+    expect(d.output).toEqual({})
+    expect(readState(agent, stateRoot)!.state).toBe('down')
+    drop(mailRoot, agent)
+    expect((await gate(agent, {}, { stateRoot, mailRoot })).reason).toBe(REASON_UNREAD)
+    expect(isAsleep(agent, stateRoot)).toBe(true)
+  })
+
+  it('H2: a turn that ended without a packet gets one from the hook (autoReport), once; a failed one falls back to the report reason', async () => {
+    const { stateRoot, mailRoot, agent } = dirs()
+    await setState(agent, 'working', { stateRoot, mailRoot, turn: true })
+    await query(`INSERT INTO tasks (id, title, owner, status) VALUES ($1, 'open', $2, 'in_progress')`, [`t-${randomUUID().slice(0, 8)}`, agent])
+    let calls = 0
+    const autoReport = async () => {
+      calls++
+      await query(`INSERT INTO messages (sender, recipient, content_sha256, dedup_key, origin) VALUES ($1, 'desktop', $2, $2, $1)`, [agent, `sha-${randomUUID()}`])
+      return true
+    }
+    const d = await gate(agent, {}, { stateRoot, mailRoot, exec: pool(), autoReport })
+    expect(calls).toBe(1)
+    expect(d.reason).toBe(reasonWait(agent))
+    expect(d.note).toMatch(/auto status packet sent/)
+    await gate(agent, { stop_hook_active: true }, { stateRoot, mailRoot, exec: pool(), autoReport })
+    expect(calls).toBe(1) // a packet exists this turn: no second one
+
+    const b = dirs()
+    await setState(b.agent, 'working', { stateRoot: b.stateRoot, mailRoot: b.mailRoot, turn: true })
+    await query(`INSERT INTO tasks (id, title, owner, status) VALUES ($1, 'open', $2, 'in_progress')`, [`t-${randomUUID().slice(0, 8)}`, b.agent])
+    const f = await gate(b.agent, {}, { stateRoot: b.stateRoot, mailRoot: b.mailRoot, exec: pool(), autoReport: async () => { throw new Error('no route') } })
+    expect(f.reason).toBe(REASON_REPORT)
+    expect(f.note).toMatch(/auto status packet failed/)
+  })
+
+  it('loop guard: the same unread reason twice in a row while continuing falls through to the mail wait (which returns at once)', async () => {
     const { stateRoot, mailRoot, agent } = dirs()
     drop(mailRoot, agent)
     const first = await gate(agent, { stop_hook_active: false }, { stateRoot, mailRoot })
     expect(first.reason).toBe(REASON_UNREAD)
     const second = await gate(agent, { stop_hook_active: true }, { stateRoot, mailRoot })
-    expect(second.reason).toBeNull()
+    expect(second.reason).toBe(reasonWait(agent))
     expect(second.note).toMatch(/loop guard/)
   })
 
   it('a DB failure falls back to the mailbox check and never throws', async () => {
     const { stateRoot, mailRoot, agent } = dirs()
     const d = await gate(agent, {}, { stateRoot, mailRoot, exec: { query: async () => Promise.reject(new Error('down')) } })
-    expect(d.reason).toBeNull()
+    expect(d.reason).toBe(reasonWait(agent))
     expect(d.note).toMatch(/DB/)
   })
 })
@@ -94,7 +142,10 @@ describe('bion mail wait', () => {
     const r = await p
     expect(r.timedOut).toBe(false)
     expect(r.ids).toEqual([name.replace(/\.md$/, '')])
-    expect(readState(agent, stateRoot)!.state).toBe('working')
+    const st = readState(agent, stateRoot)!
+    expect(st.state).toBe('working')
+    expect(st.turn_started).toBeTruthy() // mail starts a new stretch of work that owes its own packet
+    expect(st.last_wait_at).toBeTruthy()
   })
 
   it('times out cleanly with no mail', async () => {

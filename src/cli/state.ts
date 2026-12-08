@@ -2,7 +2,7 @@ import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { isAgentState, setState, AGENT_STATES } from '../core/agentState.js'
 import { parseMailArgv } from './mail.js'
-import { isMailWaitCall, isPrimarySession, readHookInput, str } from './hookInput.js'
+import { isMailWaitCall, isPrimarySession, readHookInput, resolveAgent, str } from './hookInput.js'
 
 // `bion state <agent> <working|idle|waiting|waiting-mail|up|down> [--tool T] [--why W] [--session S]
 //  [--cwd C] [--turn] [--no-db]` — the heartbeat verb Claude Code hooks call (§7.1). Flags win over
@@ -12,13 +12,14 @@ const USAGE = `usage: bion state <agent> <${AGENT_STATES.join('|')}> [--tool T] 
 
 async function main(): Promise<void> {
   const { positional, flags } = parseMailArgv(process.argv.slice(2))
-  const [agent, state] = positional
-  if (!agent || !state || !isAgentState(state)) {
+  const [argAgent, state] = positional
+  if (!argAgent || !state || !isAgentState(state)) {
     console.error(USAGE)
     return
   }
   if (!isPrimarySession()) return
   const hook = await readHookInput()
+  const agent = resolveAgent(argAgent, flags.session ? { ...hook, session_id: flags.session } : hook)
   if (state === 'working' && isMailWaitCall(hook)) return
   const exec = flags['no-db'] ? undefined : (await import('../db/pool.js')).pool()
   const r = await setState(agent, state, {
