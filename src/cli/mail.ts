@@ -6,7 +6,7 @@ import { closePool } from '../db/pool.js'
 import { pointer, serialize, parse, validate } from '../comms/protocol.js'
 import { KovAdapter } from '../adapters/kov.js'
 import { DesktopAdapter } from '../adapters/desktop.js'
-import { isValidProjectName, RESERVED_BOX_NAMES } from '../mailbox/mailbox.js'
+import { isValidProjectName, listBox, RESERVED_BOX_NAMES } from '../mailbox/mailbox.js'
 import type { AgentAdapter, DispatchResult, PollResult } from '../adapters/types.js'
 import { claimTaskForMessage, closeTasksForReport, createDirectiveTask, DIRECTIVE_INTENTS, CLOSING_INTENTS } from '../core/directiveTasks.js'
 import { clearSleepFlag, patchState, readState, setSleepFlag, unreadCount } from '../core/agentState.js'
@@ -223,17 +223,15 @@ export function runLiveNotify(text: string): { ok: boolean; output: string; text
 }
 
 /**
- * For packets the hooks and the daemon send by themselves: fire the same live-notify in the background, so a
- * hook never waits on the UI (a hook must not stall Claude Code). Output, including any LIVE-NOTIFY FAILED
- * line, is appended to .bion/state/live-notify.log.
+ * Fire a live-notify line in the background (the daemon's FAULT line): never waits on the UI. Output, including
+ * any LIVE-NOTIFY FAILED line, is appended to .bion/state/live-notify.log.
  */
-export function liveNotifyDetached(args: SendArgs, id: string): void {
-  const line = liveNotifyLine(args, id)
+export function liveNotifyTextDetached(line: string): void {
   if (!line || process.env.BION_LIVE_NOTIFY === 'off') return
   try {
     const dir = resolve(REPO_DIR, '.bion', 'state')
     mkdirSync(dir, { recursive: true })
-    // PowerShell started detached (no console) never runs its script, and a plain child dies with the hook:
+    // PowerShell started detached (no console) never runs its script, and a plain child dies with its parent:
     // `cmd /c start` gives it a console of its own (hidden). The line goes through a file, so cmd never parses it.
     const textFile = resolve(dir, `live-notify-${process.pid}-${Date.now()}.txt`)
     writeFileSync(textFile, line, 'utf8')
@@ -245,47 +243,23 @@ export function liveNotifyDetached(args: SendArgs, id: string): void {
     })
     child.unref()
   } catch {
-    // never let a notify problem break a hook
+    // never let a notify problem break the caller
   }
 }
 
 /**
- * Desk 11 Dec (noise rule): automatic hook packets live-notify only when the agent's state changes
- * (working -> waiting once, waiting -> working once, error, down), never for a repeat of the same state.
- * Real sends (reports, answers, questions, acks through the CLI) always notify and mark the agent `working`.
+ * Desk 11 Dec notify spec (rule A): only content mails live-notify. One notify per mail, carrying the mail's note.
+ * Never for ack, status, hook or daemon packets, tests, or any "working"/"waiting" chatter.
  */
-function notifyStatePath(agent: string): string {
-  return resolve(REPO_DIR, '.bion', 'state', `${agent}.notify-state`)
-}
-export function lastNotifiedState(agent: string): string | null {
-  try {
-    return readFileSync(notifyStatePath(agent), 'utf8').trim() || null
-  } catch {
-    return null
-  }
-}
-export function markNotifiedState(agent: string, state: string): void {
-  try {
-    mkdirSync(resolve(REPO_DIR, '.bion', 'state'), { recursive: true })
-    writeFileSync(notifyStatePath(agent), state, 'utf8')
-  } catch {
-    // best effort
-  }
-}
-/** True when a hook packet in `state` should live-notify (and records it); `error` and `down` always do. */
-export function shouldNotifyState(agent: string, state: string): boolean {
-  const last = lastNotifiedState(agent)
-  if (state !== 'error' && state !== 'down' && last === state) return false
-  markNotifiedState(agent, state)
-  return true
-}
+export const NOTIFY_INTENTS = new Set(['report', 'answer', 'question', 'blocked', 'need', 'ready'])
 
-/** The live-notify line for a send, or null when the recipient is not a Desktop identity. */
+/** The live-notify line for a send, or null when it must not notify. */
 export function liveNotifyLine(args: SendArgs, id: string): string | null {
   if (!(DESKTOP_IDS as readonly string[]).includes(args.to)) return null
   if ((DESKTOP_IDS as readonly string[]).includes(args.from)) return null
+  if (!NOTIFY_INTENTS.has(args.intent)) return null
   const what = (args.note ?? args.summary ?? args.intent).replace(/[\r\n"]+/g, ' ').trim()
-  return `[${args.from} live-notify] mail ${id.slice(0, 8)} (${args.intent}): ${what}`
+  return `[${args.from}] mail ${id.slice(0, 8)} (${args.intent}): ${what}`
 }
 
 function liveNotifyFor(args: SendArgs, id: string) {
@@ -303,12 +277,11 @@ async function main(): Promise<void> {
     for (const t of result.closed ?? []) console.log(`task ${t.id} -> ${t.status}`)
     if (result.warning) console.log(`WARNING: ${result.warning}`)
     if (result.deduped) console.log('(deduped: identical packet already existed)')
-    // Forces 11 Dec: EVERY mail to a Desktop identity is followed at once by a live-notify (the only
-    // signal Desktop sees without polling). Part of the send itself, not a habit; fails loudly.
+    // Desk 11 Dec spec: every content mail (report, answer, question, blocked, need, ready) to a Desktop identity is
+    // followed at once by one live-notify (the only signal Desktop sees without polling). Part of the send; fails loudly.
     if (!result.deduped) {
       const args = parseSendArgs(rest)
       const n = liveNotifyFor(args, result.message.id)
-      if (n) markNotifiedState(args.from, 'working')
       if (n) {
         console.log(n.output)
         if (!n.ok) {
@@ -316,6 +289,15 @@ async function main(): Promise<void> {
           process.exitCode = 3
         }
       }
+    }
+  } else if (cmd === 'peek') {
+    // rule D (Desk 11 Dec): read unread mail WITHOUT consuming it, so a daemon-wake session that cannot do the work leaves it for the interactive session
+    const { as } = parsePollArgs(rest)
+    const files = listBox(as, 'unread')
+    if (!files.length) console.log('(no mail)')
+    for (const f of files) {
+      console.log(`[unread] ${f}`)
+      for (const l of readFileSync(f, 'utf8').split(/\r?\n/)) if (l.trim()) console.log(`  ${l.replace(/^@/, '')}`)
     }
   } else if (cmd === 'notify') {
     const { flags } = parseMailArgv(rest)
@@ -331,7 +313,7 @@ async function main(): Promise<void> {
     const r = await waitForMail(w.agent, w.max, { exec: pool() })
     console.log(r.timedOut ? `(no mail after ${w.max}s): run the wait again` : `mail: ${r.ids.join(' ')} — poll (bion mail poll --as ${w.agent}) and act now`)
   } else {
-    throw new Error('usage: bion mail <send|poll|wait|notify> ...')
+    throw new Error('usage: bion mail <send|poll|peek|wait|notify> ...')
   }
 }
 

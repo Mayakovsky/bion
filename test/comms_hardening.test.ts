@@ -7,7 +7,7 @@ import { query, pool, readState, setState } from '../src/index.js'
 import { isAsleep, patchState, setSleepFlag } from '../src/core/agentState.js'
 import { deskFor, firstNotice, lastAssistantText, shortNote, unreadInjection } from '../src/core/hookPackets.js'
 import { agentFromCwdTree, resolveAgent } from '../src/cli/hookInput.js'
-import { createWakeState, wakeCommand, wakeEnv, wakeTick } from '../src/daemon/wake.js'
+import { createWakeState, wakeCommand, wakeEnv, wakePrompt, wakeTick } from '../src/daemon/wake.js'
 import { agentStatusRows } from '../src/core/agentStatusView.js'
 
 // Comms hardening (BION-COMMS-HARDENING-KOV-directive.md, 8 Dec 2026): hook packets, agent identity, the sleep flag, the daemon wake, agent_status.
@@ -181,13 +181,14 @@ describe('daemon wake (H5)', () => {
   }
   function harness() {
     const stateRoot = tmp('bion-st-'), mailRoot = tmp('bion-mail-')
-    const spawned: string[] = [], sent: string[] = []
+    const spawned: string[] = [], sent: string[] = [], faults: string[] = []
     const opts = {
       stateRoot, mailRoot, exec: pool(),
       spawnWake: (a: string) => { spawned.push(a); return { pid: 1, exitCode: 0 } },
       sendPacket: async (a: string, intent: string, note: string) => { sent.push(`${a} ${intent} ${note}`) },
+      notify: async (line: string) => { faults.push(line) },
     }
-    return { stateRoot, mailRoot, spawned, sent, opts }
+    return { stateRoot, mailRoot, spawned, sent, faults, opts }
   }
 
   it('wakes an agent idle over 10 min with unread mail; logs agent.wake; Desktop gets "woke"', async () => {
@@ -241,8 +242,8 @@ describe('daemon wake (H5)', () => {
   it('the wake command resumes the agent\'s own session in its start folder, in the configured permission mode', () => {
     const d = tmp('bion-cwd-')
     const st = { agent: 'kov', session_id: 'abc', session_cwd: d, cwd: 'C:/nowhere-x' } as any
-    expect(wakeCommand(st, {})).toEqual({ cmd: 'claude', args: ['--resume', 'abc', '-p', 'bion: poll mail and act. You are kov: run `bion mail poll --as kov`, act on each packet, and report to Desktop with `bion mail send --from kov`.', '--permission-mode', 'default', '--allowedTools', 'Bash(bion:*)', 'PowerShell(bion:*)', 'Read', 'Edit(./**)'], cwd: d })
-    expect(wakeCommand({ agent: 'kov2', session_id: null, cwd: d } as any, { BION_WAKE_PERMISSION_MODE: 'acceptEdits', BION_WAKE_ALLOWED_TOOLS: 'Bash(bion:*), Read' }).args).toEqual(['-p', 'bion: poll mail and act. You are kov2: run `bion mail poll --as kov2`, act on each packet, and report to Desktop with `bion mail send --from kov2`.', '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(bion:*)', 'Read'])
+    expect(wakeCommand(st, {})).toEqual({ cmd: 'claude', args: ['--resume', 'abc', '-p', wakePrompt('kov'), '--permission-mode', 'default', '--allowedTools', 'Bash(bion:*)', 'PowerShell(bion:*)', 'Read', 'Edit(./**)'], cwd: d })
+    expect(wakeCommand({ agent: 'kov2', session_id: null, cwd: d } as any, { BION_WAKE_PERMISSION_MODE: 'acceptEdits', BION_WAKE_ALLOWED_TOOLS: 'Bash(bion:*), Read' }).args).toEqual(['-p', wakePrompt('kov2'), '--permission-mode', 'acceptEdits', '--allowedTools', 'Bash(bion:*)', 'Read'])
     expect(wakeCommand(st, {}).args).not.toContain('bypassPermissions')
     expect(wakeEnv('kov2', { PATH: 'p', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'x', CLAUDE_CODE_CHILD_SESSION: '1', CLAUDE_CODE_MESSAGING_SOCKET: 's', CLAUDE_EFFORT: 'high' })).toEqual({ PATH: 'p', CLAUDE_EFFORT: 'high', BION_AGENT: 'kov2' })
   })
@@ -260,5 +261,63 @@ describe('agent_status (H6)', () => {
     expect(rows[0]).toMatchObject({ agent: a, state: 'idle', unread: 1, asleep: false })
     expect(rows[0]!.fault).toMatch(/idle 15 min with 1 unread/)
     expect(rows[1]).toMatchObject({ agent: b, state: 'waiting-mail', unread: 1, asleep: true, fault: null })
+  })
+})
+
+
+describe('notify spec (Desk 11 Dec): FAULT line from the daemon', () => {
+  const base = (stateRoot: string, agent: string, state: any, minsAgo: number) => {
+    patchState(agent, { state, since: new Date(Date.now() - minsAgo * 60_000).toISOString(), session_id: 'sess-1', cwd: stateRoot, session_cwd: stateRoot }, stateRoot)
+  }
+  function harness() {
+    const stateRoot = tmp('bion-st-'), mailRoot = tmp('bion-mail-')
+    const faults: string[] = []
+    const opts = {
+      stateRoot, mailRoot, exec: pool(),
+      spawnWake: () => ({ pid: 1, exitCode: 0 }),
+      sendPacket: async () => {},
+      notify: async (line: string) => { faults.push(line) },
+    }
+    return { stateRoot, mailRoot, faults, opts }
+  }
+  it('idle with no work: zero FAULT lines', async () => {
+    const h = harness()
+    const agent = `f-${randomUUID().slice(0, 6)}`
+    base(h.stateRoot, agent, 'waiting-mail', 30)
+    const ws = createWakeState()
+    for (let i = 0; i < 5; i++) await wakeTick(ws, { ...h.opts, agents: [agent] }, Date.now() + i * 60_000)
+    expect(h.faults).toEqual([])
+  })
+  it('a pending task without a report, idle over 5 min: exactly one FAULT, again only after it clears and recurs', async () => {
+    const h = harness()
+    const agent = `f-${randomUUID().slice(0, 6)}`
+    const task = `t-${randomUUID().slice(0, 8)}`
+    base(h.stateRoot, agent, 'waiting-mail', 4)
+    await query(`INSERT INTO tasks (id, title, owner, status) VALUES ($1, 'open', $2, 'claimed')`, [task, agent])
+    const ws = createWakeState()
+    let t = Date.now()
+    await wakeTick(ws, { ...h.opts, agents: [agent] }, t) // idle 4 min: not yet
+    expect(h.faults).toEqual([])
+    for (let i = 0; i < 6; i++) await wakeTick(ws, { ...h.opts, agents: [agent] }, (t += 60_000))
+    expect(h.faults).toEqual([`[${agent}] FAULT: idle, ${task} pending`])
+    await query(`UPDATE tasks SET status = 'done' WHERE id = $1`, [task])
+    await wakeTick(ws, { ...h.opts, agents: [agent] }, (t += 60_000)) // cleared
+    drop(h.mailRoot, agent)
+    await wakeTick(ws, { ...h.opts, agents: [agent] }, (t += 60_000)) // recurs: unread mail
+    expect(h.faults.length).toBe(2)
+    expect(h.faults[1]).toMatch(/FAULT: idle, 1 unread mail pending/)
+  })
+  it('the wake prompt peeks first and leaves mail it cannot do unread (rule D)', () => {
+    const p = wakePrompt('kov')
+    expect(p).toContain('bion mail peek --as kov')
+    expect(p).toContain('do NOT poll')
+  })
+  it('working agents never fault', async () => {
+    const h = harness()
+    const agent = `f-${randomUUID().slice(0, 6)}`
+    base(h.stateRoot, agent, 'working', 30)
+    drop(h.mailRoot, agent)
+    await wakeTick(createWakeState(), { ...h.opts, agents: [agent] })
+    expect(h.faults).toEqual([])
   })
 })

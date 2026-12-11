@@ -15,7 +15,11 @@ import type { Executor } from '../db/pool.js'
 export const WAKE_PROMPT = 'bion: poll mail and act'
 /** The wake prompt names the agent and its poll command, so a session that starts without context still knows who it is. */
 export function wakePrompt(agent: string): string {
-  return `${WAKE_PROMPT}. You are ${agent}: run \`bion mail poll --as ${agent}\`, act on each packet, and report to Desktop with \`bion mail send --from ${agent}\`.`
+  return (
+    `${WAKE_PROMPT}. You are ${agent}, woken by the daemon with only the bion CLI and file reads/edits. First run \`bion mail peek --as ${agent}\` (reads without consuming). ` +
+    `If any packet needs the screen, ssh, a browser, or anything beyond the bion CLI and file edits, do NOT poll: stop at once and leave the mail unread for the interactive session (the daemon raises a FAULT line). ` +
+    `Otherwise run \`bion mail poll --as ${agent}\`, act on each packet, and report to Desktop with \`bion mail send --from ${agent}\`.`
+  )
 }
 /** What a woken session may do without a person: the bion CLI (from either shell), and read and edit (incl. write) files in the folder it runs in. */
 export const WAKE_ALLOWED_TOOLS = ['Bash(bion:*)', 'PowerShell(bion:*)', 'Read', 'Edit(./**)'] // Edit rules cover every file-writing tool (a Write(...) rule is ignored)
@@ -35,21 +39,27 @@ export interface WakeOptions {
   sendPacket?: (agent: string, intent: string, note: string, fields: Record<string, string>) => Promise<void>
   /** Kill a wake that runs longer than this. Default 45 minutes. */
   maxRunMs?: number
+  /** FAULT threshold (rule C): idle this long with work pending. Default 5 minutes. */
+  faultMs?: number
+  /** Sends the FAULT live-notify line; tests replace it. Default: scripts/live-notify.ps1 in the background. */
+  notify?: (line: string) => Promise<void>
 }
 
 export interface WakeState {
   history: Record<string, number[]>
   capNotifiedAt: Record<string, number>
   running: Record<string, { pid?: number; exitCode: number | null } | ChildProcess>
+  /** rule C: the fault each agent was last notified for ('' = none open); a fault notifies once, again only after it clears */
+  fault: Record<string, string>
 }
 
 export function createWakeState(): WakeState {
-  return { history: {}, capNotifiedAt: {}, running: {} }
+  return { history: {}, capNotifiedAt: {}, running: {}, fault: {} }
 }
 
 export interface WakeDecision {
   agent: string
-  action: 'skip' | 'woke' | 'cap'
+  action: 'skip' | 'woke' | 'cap' | 'fault'
   why: string
 }
 
@@ -77,16 +87,56 @@ function defaultSpawn(agent: string, st: AgentStateFile): ChildProcess {
 }
 
 async function defaultSend(agent: string, intent: string, note: string, fields: Record<string, string>): Promise<void> {
-  const { sendMail, liveNotifyDetached } = await import('../cli/mail.js')
-  const args = { from: agent, to: deskFor(agent), intent, refs: [], fields: { ...fields, at: new Date().toISOString() }, note } // `at`: an identical packet would be dropped as a duplicate
-  const r = await sendMail(args)
-  if (r.message?.id && !r.deduped) liveNotifyDetached(args, r.message.id) // Desk 11 Dec: every packet to Desktop live-notifies
+  const { sendMail } = await import('../cli/mail.js')
+  // daemon packets never live-notify (Desk 11 Dec spec, rule A); the FAULT line below is the daemon's only notify
+  await sendMail({ from: agent, to: deskFor(agent), intent, refs: [], fields: { ...fields, at: new Date().toISOString() }, note }) // `at`: an identical packet would be dropped as a duplicate
+}
+
+async function defaultNotify(line: string): Promise<void> {
+  const { liveNotifyTextDetached } = await import('../cli/mail.js')
+  liveNotifyTextDetached(line)
 }
 
 async function openTask(agent: string, exec: Executor | undefined): Promise<string | null> {
   if (!exec) return null
   const r = await exec.query<{ id: string }>(`SELECT id FROM tasks WHERE owner = $1 AND status IN ('claimed','in_progress') ORDER BY updated DESC LIMIT 1`, [agent])
   return r.rows[0]?.id ?? null
+}
+
+/** rule C: an open task of `agent` with no packet from it since the task last changed (a task without a report) */
+async function taskWithoutReport(agent: string, exec: Executor | undefined): Promise<string | null> {
+  if (!exec) return null
+  const r = await exec.query<{ id: string }>(
+    `SELECT t.id FROM tasks t WHERE t.owner = $1 AND t.status IN ('claimed','in_progress')
+       AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.sender = $1 AND m.ts >= t.updated)
+     ORDER BY t.updated DESC LIMIT 1`,
+    [agent],
+  )
+  return r.rows[0]?.id ?? null
+}
+
+/**
+ * Desk 11 Dec notify spec, rule C: the daemon's only live-notify. An agent idle over `faultMs` (5 min) with work pending
+ * (unread mail, or a task without a report) raises ONE line, "FAULT: idle, <work> pending" (+ "needs interactive session"
+ * when a daemon wake already ran in this idle stretch and left the work). No repeat until the fault clears and recurs.
+ */
+async function faultCheck(ws: WakeState, agent: string, st: AgentStateFile | null, opts: WakeOptions, now: number): Promise<WakeDecision | null> {
+  const faultMs = opts.faultMs ?? 5 * 60_000
+  const idle = !!st && st.state !== 'working' && st.state !== 'up' && !isAsleep(agent, opts.stateRoot) && now - new Date(st.since).getTime() > faultMs
+  const unread = idle ? unreadCount(agent, opts.mailRoot) : 0
+  const task = idle ? await taskWithoutReport(agent, opts.exec).catch(() => null) : null
+  if (!idle || (!unread && !task)) {
+    ws.fault[agent] = ''
+    return null
+  }
+  const work = task ? `${task}` : `${unread} unread mail`
+  const wokeSince = (ws.history[agent] ?? []).some((t) => t >= new Date(st!.since).getTime())
+  if (ws.fault[agent]) return null // raised once for this fault: no repeat until it clears
+  const line = `[${agent}] FAULT: idle, ${work} pending${wokeSince ? ', needs interactive session' : ''}`
+  ws.fault[agent] = work
+  await (opts.notify ?? defaultNotify)(line).catch(() => {})
+  await recordEvent({ kind: 'agent.fault', source: 'daemon:wake', payload: { agent, work, woken: wokeSince }, dedupKey: `agent.fault:${agent}:${now}` }, opts.exec).catch(() => {})
+  return { agent, action: 'fault', why: line }
 }
 
 export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date.now()): Promise<WakeDecision[]> {
@@ -100,6 +150,8 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
     if (run && run.exitCode === null) { skip('a wake is still running'); continue }
     delete ws.running[agent]
     const st = readState(agent, opts.stateRoot)
+    const f = await faultCheck(ws, agent, st, opts, now)
+    if (f) console.log(`[daemon] ${f.why}`)
     if (!st) { skip('no state'); continue }
     if (isAsleep(agent, opts.stateRoot)) { skip('sleep flag'); continue }
     if (st.state === 'working' || st.state === 'up') { skip(`state ${st.state}`); continue }
