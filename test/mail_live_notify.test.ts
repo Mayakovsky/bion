@@ -25,3 +25,29 @@ describe('live-notify on every send to Desktop (Forces 11 Dec)', () => {
     try { expect(runLiveNotify('x').ok).toBe(true) } finally { delete process.env.BION_LIVE_NOTIFY }
   })
 })
+
+import { shouldNotifyState, lastNotifiedState } from '../src/cli/mail.js'
+import { rmSync } from 'node:fs'
+import { resolve } from 'node:path'
+
+describe('hook notifies only on a change of state (Desk 11 Dec)', () => {
+  const agent = `test-notify-${process.pid}`
+  const clean = () => rmSync(resolve('.bion', 'state', `${agent}.notify-state`), { force: true })
+  it('an idle cycle notifies once: waiting, waiting, waiting -> one', () => {
+    clean()
+    try {
+      const hits = ['waiting', 'waiting', 'waiting'].filter((s) => shouldNotifyState(agent, s)).length
+      expect(hits).toBe(1)
+      expect(lastNotifiedState(agent)).toBe('waiting')
+    } finally { clean() }
+  })
+  it('waiting -> working -> waiting notifies each change; error and down always notify', () => {
+    clean()
+    try {
+      expect(['waiting', 'working', 'working', 'waiting'].map((s) => shouldNotifyState(agent, s))).toEqual([true, true, false, true])
+      expect(shouldNotifyState(agent, 'error')).toBe(true)
+      expect(shouldNotifyState(agent, 'error')).toBe(true)
+      expect(shouldNotifyState(agent, 'down')).toBe(true)
+    } finally { clean() }
+  })
+})

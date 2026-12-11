@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url'
 import { resolve, dirname } from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { closePool } from '../db/pool.js'
 import { pointer, serialize, parse, validate } from '../comms/protocol.js'
 import { KovAdapter } from '../adapters/kov.js'
@@ -249,6 +249,37 @@ export function liveNotifyDetached(args: SendArgs, id: string): void {
   }
 }
 
+/**
+ * Desk 11 Dec (noise rule): automatic hook packets live-notify only when the agent's state changes
+ * (working -> waiting once, waiting -> working once, error, down), never for a repeat of the same state.
+ * Real sends (reports, answers, questions, acks through the CLI) always notify and mark the agent `working`.
+ */
+function notifyStatePath(agent: string): string {
+  return resolve(REPO_DIR, '.bion', 'state', `${agent}.notify-state`)
+}
+export function lastNotifiedState(agent: string): string | null {
+  try {
+    return readFileSync(notifyStatePath(agent), 'utf8').trim() || null
+  } catch {
+    return null
+  }
+}
+export function markNotifiedState(agent: string, state: string): void {
+  try {
+    mkdirSync(resolve(REPO_DIR, '.bion', 'state'), { recursive: true })
+    writeFileSync(notifyStatePath(agent), state, 'utf8')
+  } catch {
+    // best effort
+  }
+}
+/** True when a hook packet in `state` should live-notify (and records it); `error` and `down` always do. */
+export function shouldNotifyState(agent: string, state: string): boolean {
+  const last = lastNotifiedState(agent)
+  if (state !== 'error' && state !== 'down' && last === state) return false
+  markNotifiedState(agent, state)
+  return true
+}
+
 /** The live-notify line for a send, or null when the recipient is not a Desktop identity. */
 export function liveNotifyLine(args: SendArgs, id: string): string | null {
   if (!(DESKTOP_IDS as readonly string[]).includes(args.to)) return null
@@ -277,6 +308,7 @@ async function main(): Promise<void> {
     if (!result.deduped) {
       const args = parseSendArgs(rest)
       const n = liveNotifyFor(args, result.message.id)
+      if (n) markNotifiedState(args.from, 'working')
       if (n) {
         console.log(n.output)
         if (!n.ok) {

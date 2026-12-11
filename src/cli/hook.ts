@@ -4,7 +4,7 @@ import { patchState, setState } from '../core/agentState.js'
 import { gate } from '../core/gate.js'
 import { deskFor, fieldValue, firstNotice, lastAssistantText, shortNote, statusFields, unreadInjection } from '../core/hookPackets.js'
 import { isPrimarySession, readHookInput, resolveAgent, str } from './hookInput.js'
-import { sendMail, liveNotifyDetached } from './mail.js'
+import { sendMail, liveNotifyDetached, lastNotifiedState, shouldNotifyState } from './mail.js'
 
 // `bion hook <event> <agent>`: the Claude Code hooks of the comms hardening (BION-COMMS-HARDENING-KOV-directive.md, 8 Dec 2026).
 // Nothing here relies on the model remembering a rule:
@@ -19,11 +19,12 @@ import { sendMail, liveNotifyDetached } from './mail.js'
 const EVENTS = ['session-start', 'prompt', 'notify', 'stop', 'stop-failure', 'session-end'] as const
 type HookEvent = (typeof EVENTS)[number]
 
-async function status(agent: string, note: string, extra: Record<string, string> = {}): Promise<boolean> {
+async function status(agent: string, note: string, extra: Record<string, string> = {}, state = 'waiting'): Promise<boolean> {
   // `at` makes each packet unique: Bion drops a packet identical to an earlier one, and "session ended: other" repeats word for word
   const args = { from: agent, to: deskFor(agent), intent: 'status', refs: [], fields: { ...statusFields(agent), ...extra, at: new Date().toISOString() }, note: shortNote(note) || 'status' }
   const r = await sendMail(args)
-  if (r.message?.id && !r.deduped) liveNotifyDetached(args, r.message.id) // Desk 11 Dec: hook packets live-notify too
+  // Desk 11 Dec: hook packets live-notify too, but only on a change of state (no repeated "waiting")
+  if (r.message?.id && !r.deduped && shouldNotifyState(agent, state)) liveNotifyDetached(state === 'waiting' ? { ...args, note: 'now waiting for mail' } : args, r.message.id)
   return !!r.message?.id
 }
 
@@ -45,6 +46,7 @@ export async function runHook(event: HookEvent, argAgent: string, hook: Record<s
     }
     case 'prompt': {
       await setState(agent, 'working', { session, cwd, why: 'prompt', turn: true, exec })
+      if (lastNotifiedState(agent) === 'waiting') await status(agent, 'working: new prompt', {}, 'working') // waiting -> working, once
       inject('UserPromptSubmit', unreadInjection(agent))
       return
     }
@@ -66,13 +68,13 @@ export async function runHook(event: HookEvent, argAgent: string, hook: Record<s
     case 'stop-failure': {
       const why = str(hook.error) ?? str(hook.error_details) ?? str(hook.reason) ?? 'unknown'
       await setState(agent, 'waiting', { session, cwd, why: `error: ${fieldValue(why, 80)}`, exec })
-      await status(agent, `error: ${why}`, { error: fieldValue(why) })
+      await status(agent, `error: ${why}`, { error: fieldValue(why) }, 'error')
       return
     }
     case 'session-end': {
       const why = str(hook.reason) ?? 'other'
       await setState(agent, 'down', { session, cwd, why: `session ended: ${why}`, exec })
-      await status(agent, `session ended: ${why}`)
+      await status(agent, `session ended: ${why}`, {}, 'down')
       return
     }
   }
