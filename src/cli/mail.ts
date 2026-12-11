@@ -1,5 +1,7 @@
 import { fileURLToPath } from 'node:url'
-import { resolve } from 'node:path'
+import { resolve, dirname } from 'node:path'
+import { spawn, spawnSync } from 'node:child_process'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { closePool } from '../db/pool.js'
 import { pointer, serialize, parse, validate } from '../comms/protocol.js'
 import { KovAdapter } from '../adapters/kov.js'
@@ -207,6 +209,59 @@ export function formatPollResult(result: PollResult): string {
   return lines.length ? lines.join('\n') : '(no mail)'
 }
 
+const REPO_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
+
+/** Run scripts/live-notify.ps1 (types into the Claude Desktop prompt box and presses Send; retries; exit 1 = failed). */
+export function runLiveNotify(text: string): { ok: boolean; output: string; text: string } {
+  if (process.env.BION_LIVE_NOTIFY === 'off') return { ok: true, output: 'live-notify skipped (BION_LIVE_NOTIFY=off)', text }
+  const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', resolve(REPO_DIR, 'scripts', 'live-notify.ps1'), '-Text', text], {
+    encoding: 'utf8',
+    timeout: 180_000,
+  })
+  const output = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim() || (r.error ? String(r.error) : '')
+  return { ok: r.status === 0, output, text }
+}
+
+/**
+ * For packets the hooks and the daemon send by themselves: fire the same live-notify in the background, so a
+ * hook never waits on the UI (a hook must not stall Claude Code). Output, including any LIVE-NOTIFY FAILED
+ * line, is appended to .bion/state/live-notify.log.
+ */
+export function liveNotifyDetached(args: SendArgs, id: string): void {
+  const line = liveNotifyLine(args, id)
+  if (!line || process.env.BION_LIVE_NOTIFY === 'off') return
+  try {
+    const dir = resolve(REPO_DIR, '.bion', 'state')
+    mkdirSync(dir, { recursive: true })
+    // PowerShell started detached (no console) never runs its script, and a plain child dies with the hook:
+    // `cmd /c start` gives it a console of its own (hidden). The line goes through a file, so cmd never parses it.
+    const textFile = resolve(dir, `live-notify-${process.pid}-${Date.now()}.txt`)
+    writeFileSync(textFile, line, 'utf8')
+    const child = spawn('cmd.exe', ['/d', '/c', 'start', '""', '/min', 'powershell', '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-STA',
+      '-File', resolve(REPO_DIR, 'scripts', 'live-notify.ps1'), '-TextFile', textFile, '-Log', resolve(dir, 'live-notify.log')], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    child.unref()
+  } catch {
+    // never let a notify problem break a hook
+  }
+}
+
+/** The live-notify line for a send, or null when the recipient is not a Desktop identity. */
+export function liveNotifyLine(args: SendArgs, id: string): string | null {
+  if (!(DESKTOP_IDS as readonly string[]).includes(args.to)) return null
+  if ((DESKTOP_IDS as readonly string[]).includes(args.from)) return null
+  const what = (args.note ?? args.summary ?? args.intent).replace(/[\r\n"]+/g, ' ').trim()
+  return `[${args.from} live-notify] mail ${id.slice(0, 8)} (${args.intent}): ${what}`
+}
+
+function liveNotifyFor(args: SendArgs, id: string) {
+  const line = liveNotifyLine(args, id)
+  return line ? runLiveNotify(line) : null
+}
+
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2)
   if (cmd === 'send') {
@@ -217,6 +272,25 @@ async function main(): Promise<void> {
     for (const t of result.closed ?? []) console.log(`task ${t.id} -> ${t.status}`)
     if (result.warning) console.log(`WARNING: ${result.warning}`)
     if (result.deduped) console.log('(deduped: identical packet already existed)')
+    // Forces 11 Dec: EVERY mail to a Desktop identity is followed at once by a live-notify (the only
+    // signal Desktop sees without polling). Part of the send itself, not a habit; fails loudly.
+    if (!result.deduped) {
+      const args = parseSendArgs(rest)
+      const n = liveNotifyFor(args, result.message.id)
+      if (n) {
+        console.log(n.output)
+        if (!n.ok) {
+          console.error(`LIVE-NOTIFY FAILED for mail ${result.message.id}: the mail is in Desktop's box but Desktop was NOT told. Retry: bion mail notify --text "${n.text}"`)
+          process.exitCode = 3
+        }
+      }
+    }
+  } else if (cmd === 'notify') {
+    const { flags } = parseMailArgv(rest)
+    if (!flags.text) throw new Error('usage: bion mail notify --text "<line>"')
+    const n = runLiveNotify(flags.text)
+    console.log(n.output)
+    if (!n.ok) process.exitCode = 3
   } else if (cmd === 'poll') {
     const result = await pollMail(parsePollArgs(rest))
     console.log(formatPollResult(result))
@@ -225,7 +299,7 @@ async function main(): Promise<void> {
     const r = await waitForMail(w.agent, w.max, { exec: pool() })
     console.log(r.timedOut ? `(no mail after ${w.max}s): run the wait again` : `mail: ${r.ids.join(' ')} — poll (bion mail poll --as ${w.agent}) and act now`)
   } else {
-    throw new Error('usage: bion mail <send|poll|wait> ...')
+    throw new Error('usage: bion mail <send|poll|wait|notify> ...')
   }
 }
 
