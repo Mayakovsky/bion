@@ -77,8 +77,10 @@ function defaultSpawn(agent: string, st: AgentStateFile): ChildProcess {
 }
 
 async function defaultSend(agent: string, intent: string, note: string, fields: Record<string, string>): Promise<void> {
-  const { sendMail } = await import('../cli/mail.js')
-  await sendMail({ from: agent, to: deskFor(agent), intent, refs: [], fields: { ...fields, at: new Date().toISOString() }, note }) // `at`: an identical packet would be dropped as a duplicate
+  const { sendMail, liveNotifyDetached } = await import('../cli/mail.js')
+  const args = { from: agent, to: deskFor(agent), intent, refs: [], fields: { ...fields, at: new Date().toISOString() }, note } // `at`: an identical packet would be dropped as a duplicate
+  const r = await sendMail(args)
+  if (r.message?.id && !r.deduped) liveNotifyDetached(args, r.message.id) // Desk 11 Dec: every packet to Desktop live-notifies
 }
 
 async function openTask(agent: string, exec: Executor | undefined): Promise<string | null> {

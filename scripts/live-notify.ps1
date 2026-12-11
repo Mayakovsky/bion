@@ -2,13 +2,23 @@
 # This is the only signal that reaches Desktop (and Forces) at once; mail alone waits for a poll.
 # Called by `bion mail send` after EVERY mail to desktop/desktop2. Retries until it sends;
 # exits 1 (loudly) if every attempt failed, so the sender knows Desktop was NOT told.
-# usage: powershell -NoProfile -ExecutionPolicy Bypass -File live-notify.ps1 -Text "<line>" [-Attempts 12] [-DelayMs 5000]
+# usage: powershell -NoProfile -ExecutionPolicy Bypass -STA -File live-notify.ps1 (-Text "<line>" | -TextFile <path>) [-Attempts 12] [-DelayMs 5000] [-Log <path>]
 param(
-  [Parameter(Mandatory = $true)][string]$Text,
+  [string]$Text = '',
+  [string]$TextFile = '',
   [int]$Attempts = 12,
-  [int]$DelayMs = 5000
+  [int]$DelayMs = 5000,
+  [string]$Log = ''
 )
 $ErrorActionPreference = 'Stop'
+function Say([string]$m) {
+  Write-Output $m
+  if ($Log) { try { Add-Content -Path $Log -Value ("{0} {1}" -f (Get-Date -Format o), $m) -Encoding utf8 } catch {} }
+}
+trap { Say "live-notify crashed: $($_.Exception.Message)"; exit 1 }
+# -TextFile: the background path (via cmd start) passes the line in a file so cmd never parses it
+if ($TextFile) { $Text = [System.IO.File]::ReadAllText($TextFile, [System.Text.Encoding]::UTF8).Trim(); Remove-Item -LiteralPath $TextFile -ErrorAction SilentlyContinue }
+if (-not $Text) { Say 'live-notify: no text'; exit 1 }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
 $AE = [System.Windows.Automation.AutomationElement]
 $TS = [System.Windows.Automation.TreeScope]
@@ -57,12 +67,12 @@ for ($i = 1; $i -le $Attempts; $i++) {
     # proof: the Send button is gone or the box is empty once the message left
     $after = Find-ByName $win 'Send message' ([System.Windows.Automation.ControlType]::Button)
     if ($after -and $after.Current.IsEnabled) { throw 'Send button still active after click' }
-    Write-Output "live-notify sent (attempt $i)"
+    Say "live-notify sent (attempt $i): $Text"
     exit 0
   } catch {
-    Write-Output "live-notify attempt $i/$Attempts failed: $($_.Exception.Message)"
+    Say "live-notify attempt $i/$Attempts failed: $($_.Exception.Message)"
     if ($i -lt $Attempts) { Start-Sleep -Milliseconds $DelayMs }
   }
 }
-Write-Output "LIVE-NOTIFY FAILED after $Attempts attempts: Desktop was NOT told."
+Say "LIVE-NOTIFY FAILED after $Attempts attempts: Desktop was NOT told: $Text"
 exit 1

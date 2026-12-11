@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url'
 import { resolve, dirname } from 'node:path'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { closePool } from '../db/pool.js'
 import { pointer, serialize, parse, validate } from '../comms/protocol.js'
 import { KovAdapter } from '../adapters/kov.js'
@@ -219,6 +220,33 @@ export function runLiveNotify(text: string): { ok: boolean; output: string; text
   })
   const output = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim() || (r.error ? String(r.error) : '')
   return { ok: r.status === 0, output, text }
+}
+
+/**
+ * For packets the hooks and the daemon send by themselves: fire the same live-notify in the background, so a
+ * hook never waits on the UI (a hook must not stall Claude Code). Output, including any LIVE-NOTIFY FAILED
+ * line, is appended to .bion/state/live-notify.log.
+ */
+export function liveNotifyDetached(args: SendArgs, id: string): void {
+  const line = liveNotifyLine(args, id)
+  if (!line || process.env.BION_LIVE_NOTIFY === 'off') return
+  try {
+    const dir = resolve(REPO_DIR, '.bion', 'state')
+    mkdirSync(dir, { recursive: true })
+    // PowerShell started detached (no console) never runs its script, and a plain child dies with the hook:
+    // `cmd /c start` gives it a console of its own (hidden). The line goes through a file, so cmd never parses it.
+    const textFile = resolve(dir, `live-notify-${process.pid}-${Date.now()}.txt`)
+    writeFileSync(textFile, line, 'utf8')
+    const child = spawn('cmd.exe', ['/d', '/c', 'start', '""', '/min', 'powershell', '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-STA',
+      '-File', resolve(REPO_DIR, 'scripts', 'live-notify.ps1'), '-TextFile', textFile, '-Log', resolve(dir, 'live-notify.log')], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+    child.unref()
+  } catch {
+    // never let a notify problem break a hook
+  }
 }
 
 /** The live-notify line for a send, or null when the recipient is not a Desktop identity. */

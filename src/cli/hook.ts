@@ -4,7 +4,7 @@ import { patchState, setState } from '../core/agentState.js'
 import { gate } from '../core/gate.js'
 import { deskFor, fieldValue, firstNotice, lastAssistantText, shortNote, statusFields, unreadInjection } from '../core/hookPackets.js'
 import { isPrimarySession, readHookInput, resolveAgent, str } from './hookInput.js'
-import { sendMail } from './mail.js'
+import { sendMail, liveNotifyDetached } from './mail.js'
 
 // `bion hook <event> <agent>`: the Claude Code hooks of the comms hardening (BION-COMMS-HARDENING-KOV-directive.md, 8 Dec 2026).
 // Nothing here relies on the model remembering a rule:
@@ -21,7 +21,9 @@ type HookEvent = (typeof EVENTS)[number]
 
 async function status(agent: string, note: string, extra: Record<string, string> = {}): Promise<boolean> {
   // `at` makes each packet unique: Bion drops a packet identical to an earlier one, and "session ended: other" repeats word for word
-  const r = await sendMail({ from: agent, to: deskFor(agent), intent: 'status', refs: [], fields: { ...statusFields(agent), ...extra, at: new Date().toISOString() }, note: shortNote(note) || 'status' })
+  const args = { from: agent, to: deskFor(agent), intent: 'status', refs: [], fields: { ...statusFields(agent), ...extra, at: new Date().toISOString() }, note: shortNote(note) || 'status' }
+  const r = await sendMail(args)
+  if (r.message?.id && !r.deduped) liveNotifyDetached(args, r.message.id) // Desk 11 Dec: hook packets live-notify too
   return !!r.message?.id
 }
 
