@@ -248,10 +248,10 @@ export function liveNotifyTextDetached(line: string): void {
 }
 
 /**
- * Desk 11 Dec notify spec (rule A): only content mails live-notify. One notify per mail, carrying the mail's note.
+ * Desk 11 Dec notify spec (rule A): only content mails live-notify. 'done' added 12 Dec: completions went unseen. One notify per mail, carrying the mail's note.
  * Never for ack, status, hook or daemon packets, tests, or any "working"/"waiting" chatter.
  */
-export const NOTIFY_INTENTS = new Set(['report', 'answer', 'question', 'blocked', 'need', 'ready'])
+export const NOTIFY_INTENTS = new Set(['report', 'answer', 'question', 'blocked', 'need', 'ready', 'done'])
 
 /** The live-notify line for a send, or null when it must not notify. */
 export function liveNotifyLine(args: SendArgs, id: string): string | null {
@@ -277,7 +277,7 @@ async function main(): Promise<void> {
     for (const t of result.closed ?? []) console.log(`task ${t.id} -> ${t.status}`)
     if (result.warning) console.log(`WARNING: ${result.warning}`)
     if (result.deduped) console.log('(deduped: identical packet already existed)')
-    // Desk 11 Dec spec: every content mail (report, answer, question, blocked, need, ready) to a Desktop identity is
+    // Desk 11 Dec spec: every content mail (report, answer, question, blocked, need, ready, done) to a Desktop identity is
     // followed at once by one live-notify (the only signal Desktop sees without polling). Part of the send; fails loudly.
     if (!result.deduped) {
       const args = parseSendArgs(rest)
