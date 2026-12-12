@@ -5,7 +5,7 @@ const base: SendArgs = { from: 'kov', to: 'desktop', intent: 'report', refs: [],
 
 describe('live-notify: content mails only (Desk 11 Dec spec)', () => {
   it('content intents to desktop or desktop2 get one line: the mail id and its note', () => {
-    for (const intent of ['report', 'answer', 'question', 'blocked', 'need', 'ready']) {
+    for (const intent of ['report', 'answer', 'question', 'blocked', 'need', 'ready', 'done']) {
       for (const to of ['desktop', 'desktop2']) {
         expect(liveNotifyLine({ ...base, intent, to }, 'abcdef12-3456')).toBe(`[kov] mail abcdef12 (${intent}): all done`)
       }
