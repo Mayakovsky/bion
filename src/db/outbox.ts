@@ -1,4 +1,5 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { pool, query, withTransaction, type Executor } from './pool.js'
 import { isConsumed } from '../core/consumption.js'
 import { publishBodyToPath } from '../mailbox/mailbox.js'
@@ -146,16 +147,33 @@ async function recoverSendingNotifies(deps: DrainDeps = {}): Promise<DrainResult
 }
 
 /**
+ * True when the packet file is in ANY box of its recipient (unread, read, flagged, …): a packet a reader moved out of
+ * unread/ by hand is not missing. Without this, repair resurrected packets that had been filed to flagged/ or read/
+ * without a DB consumption (R2 §D.2: two old desktop packets reappeared in desktop/unread during a test run).
+ */
+export function packetPresentInAnyBox(finalPath: string): boolean {
+  if (existsSync(finalPath)) return true
+  const name = basename(finalPath)
+  const recipientDir = dirname(dirname(finalPath)) // …/<recipient>[/<project>]/unread/<file>
+  if (!existsSync(recipientDir)) return false
+  for (const box of readdirSync(recipientDir, { withFileTypes: true })) {
+    if (box.isDirectory() && existsSync(join(recipientDir, box.name, name))) return true
+  }
+  return false
+}
+
+/**
  * Repair the rename-window: re-publish any publish entry whose file never reached a box and whose
  * message is not yet consumed — from the persisted payload (the body is durable, never lost).
- * Covers a crash after claim-but-before-publish, independent of outbox status.
+ * Covers a crash after claim-but-before-publish, independent of outbox status. A packet already
+ * filed to another box of its recipient (read/, flagged/) counts as published and is left alone.
  */
 export async function repairPublishes(): Promise<number> {
   const rows = await query<OutboxRow>(`SELECT id, kind, payload, status, dedup_key, attempts FROM outbox WHERE kind = 'publish'`)
   let repaired = 0
   for (const e of rows.rows) {
     const p = e.payload as PublishPayload
-    if (!(await isConsumed(p.messageId)) && !existsSync(p.finalPath)) {
+    if (!(await isConsumed(p.messageId)) && !packetPresentInAnyBox(p.finalPath)) {
       publishBodyToPath(p.finalPath, p.body)
       repaired++
     }

@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest'
 import { randomUUID } from 'node:crypto'
-import { rmSync } from 'node:fs'
+import { rmSync, mkdirSync, renameSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, basename } from 'node:path'
+import { repairPublishes } from '../src/db/outbox.js'
+import { mailboxRoot } from '../src/mailbox/mailbox.js'
+import { repoPath } from '../src/paths.js'
 import {
   routePacket,
   stageCompletion,
@@ -116,5 +119,32 @@ describe('transactional outbox durability (rename-window)', () => {
     expect((await kov.pollStatus()).flagged).toHaveLength(1)
     await reconcile()
     expect((await kov.pollStatus()).consumed).toHaveLength(0) // still quarantined, never consumed
+  })
+})
+
+describe('repair never resurrects a filed packet; tests never touch the live mail root (R2 D.2)', () => {
+  it('a packet moved to flagged/ or read/ without a DB consumption is not re-created in unread/', async () => {
+    const root = freshRoot()
+    const routed = await routePacket({ sender: 'kov', recipient: 'desktop', body: `filed ${randomUUID()}`, origin: 'kov', mailRoot: root })
+    await drainOutbox()
+    const unread = routed.finalPath
+    const name = basename(unread)
+    for (const box of ['flagged', 'read']) {
+      const dest = join(root, 'desktop', box, name)
+      mkdirSync(join(root, 'desktop', box), { recursive: true })
+      renameSync(unread, dest) // filed by hand: no consumption row
+      await repairPublishes()
+      expect(listBox('desktop', 'unread', root)).toEqual([])
+      renameSync(dest, unread)
+    }
+    // genuinely missing everywhere → still repaired (the rename-window guarantee holds)
+    rmSync(unread)
+    await repairPublishes()
+    expect(listBox('desktop', 'unread', root)).toHaveLength(1)
+  })
+
+  it('the default mail root under tests is a throwaway dir, not the repo\'s live .bion/mail', () => {
+    expect(mailboxRoot()).not.toBe(repoPath('.bion', 'mail'))
+    expect(mailboxRoot().startsWith(tmpdir())).toBe(true)
   })
 })

@@ -13,3 +13,7 @@ config({ path: repoPath('.env.test'), override: true })
 
 // Agent state files (src/core/agentState.ts) go to a throwaway dir, never the real .bion/state/.
 if (!process.env.BION_STATE_DIR) process.env.BION_STATE_DIR = mkdtempSync(join(tmpdir(), 'bion-state-'))
+
+// Mail goes to a throwaway root too, so a test that routes without an explicit mailRoot never writes into the live
+// .bion/mail/ (and never records a live path in the test DB's outbox for a later repair to re-create; R2 §D.2).
+if (!process.env.BION_MAIL_ROOT) process.env.BION_MAIL_ROOT = mkdtempSync(join(tmpdir(), 'bion-mail-'))
