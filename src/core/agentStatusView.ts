@@ -4,7 +4,7 @@ import type { Executor } from '../db/pool.js'
 // Comms hardening H6: every agent at a glance, for Desktop's `agent_status` tool and `bion status`. One row per agent: state and since,
 // unread count, current task, last packet in and out, last daemon wake, and a fault when it has sat quiet over 10 minutes with mail unread.
 
-export const STATUS_AGENTS = ['kov', 'kov2', 'desktop', 'desktop2'] as const
+export const STATUS_AGENTS = ['kov', 'kov2', 'kov3', 'desktop', 'desktop2', 'desktop3'] as const
 
 export interface AgentStatusRow {
   agent: string

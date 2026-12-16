@@ -1,6 +1,6 @@
 # live-notify.ps1: type a line into the Claude Desktop app's prompt box and press Send.
 # This is the only signal that reaches Desktop (and Forces) at once; mail alone waits for a poll.
-# Called by `bion mail send` after EVERY mail to desktop/desktop2. Retries until it sends;
+# Called by `bion mail send` after EVERY content mail to desktop/desktop2/desktop3. Retries until it sends;
 # exits 1 (loudly) if every attempt failed, so the sender knows Desktop was NOT told.
 # usage: powershell -NoProfile -ExecutionPolicy Bypass -STA -File live-notify.ps1 (-Text "<line>" | -TextFile <path>) [-Attempts 12] [-DelayMs 5000] [-Log <path>]
 param(

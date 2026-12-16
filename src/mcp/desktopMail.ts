@@ -22,8 +22,8 @@ import { agentStatusRows, formatAgentStatus } from '../core/agentStatusView.js'
 
 const SEND_MAIL_INPUT = {
   recipient: z
-    .enum(['kov', 'kov2', 'desktop', 'desktop2'])
-    .describe('Who receives this packet — "kov", or "kov2" for FX Lab work.'),
+    .enum(['kov', 'kov2', 'kov3', 'desktop', 'desktop2', 'desktop3'])
+    .describe('Who receives this packet — "kov", "kov2" for FX Lab work, or "kov3" for Northing work.'),
   intent: z.string().min(1).describe('One verb/opcode, e.g. "status", "review", "escalate".'),
   refs: z.array(z.string()).optional().describe('Addresses of the truth: file paths, commit SHAs, task ids, diff ranges.'),
   fields: z.record(z.string(), z.string()).optional().describe('The minimal structured data needed to act.'),
@@ -41,7 +41,7 @@ const SEND_MAIL_INPUT = {
 
 /** Which Desktop this server process acts as. One stdio process serves every conversation of the client that launched
  *  it, and MCP carries no conversation id, so the identity is per PROCESS: `BION_AGENT` in the server's environment
- *  (`desktop` or `desktop2`). Unset or anything else = plain `desktop`, so an unconfigured server behaves exactly as before. */
+ *  (`desktop`, `desktop2` or `desktop3`). Unset or anything else = plain `desktop`, so an unconfigured server behaves exactly as before. */
 export function desktopIdentity(env: NodeJS.ProcessEnv = process.env): string {
   const v = env.BION_AGENT?.trim()
   return v && (DESKTOP_IDS as readonly string[]).includes(v) ? v : 'desktop'
@@ -121,7 +121,7 @@ export function createDesktopMailServer(opts: { identity?: string } = {}): McpSe
     {
       title: 'Agent status',
       description:
-        'Every agent (kov, kov2, desktop, desktop2): state and since, unread packets, current task, last packet in and out, last daemon wake, sleep flag, and a FAULT when it has been quiet over 10 min with mail unread.',
+        'Every agent (kov, kov2, kov3, desktop, desktop2, desktop3): state and since, unread packets, current task, last packet in and out, last daemon wake, sleep flag, and a FAULT when it has been quiet over 10 min with mail unread.',
     },
     async () => {
       try {
