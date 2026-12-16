@@ -50,7 +50,14 @@ describe('mailbox atomic write (Gate B: no partial reads)', () => {
     // '' as unset), so a bare `new KovAdapter()`/`new DesktopAdapter()` landed packets in
     // ./<recipient>/unread relative to cwd instead of .bion/mail/<recipient>/unread.
     expect(mailboxRoot('')).toBe(mailboxRoot(undefined))
-    expect(mailboxRoot('')).toBe(repoPath('.bion', 'mail'))
+    // with no BION_MAIL_ROOT the real default is the repo's .bion/mail (tests set BION_MAIL_ROOT to a temp dir: testEnv.ts)
+    const saved = process.env.BION_MAIL_ROOT
+    delete process.env.BION_MAIL_ROOT
+    try {
+      expect(mailboxRoot('')).toBe(repoPath('.bion', 'mail'))
+    } finally {
+      if (saved !== undefined) process.env.BION_MAIL_ROOT = saved
+    }
   })
 })
 
