@@ -25,14 +25,21 @@ $TS = [System.Windows.Automation.TreeScope]
 $PC = [System.Windows.Automation.PropertyCondition]
 
 function Find-ClaudeWindow {
+  # The Desktop app titles its window "<conversation name> - Claude" once a conversation has a name
+  # (e.g. "DCL game handoff 2 - Claude"), so an exact "Claude" match misses it (15 Dec 2026: every
+  # notify failed this way). Accept "Claude" or "... - Claude" / "... <em dash> Claude" from the claude process,
+  # and prefer the window that actually holds the prompt box.
   $procs = Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
+  $named = @()
   foreach ($p in $procs) {
     $w = $AE::FromHandle($p.MainWindowHandle)
-    if ($w -and $w.Current.Name -eq 'Claude') { return $w }
+    if ($w -and ($w.Current.Name -eq 'Claude' -or $w.Current.Name -match ' [-\u2014] Claude$')) { $named += $w }
   }
-  # fallback: any top-level window named exactly "Claude"
-  $cond = New-Object $PC($AE::NameProperty, 'Claude')
-  return $AE::RootElement.FindFirst($TS::Children, $cond)
+  foreach ($w in $named) {
+    if (Find-ByName $w 'Write your prompt to Claude' ([System.Windows.Automation.ControlType]::Edit)) { return $w }
+  }
+  if ($named.Count -gt 0) { return $named[0] }
+  return $null
 }
 
 function Find-ByName($root, [string]$name, $ctype) {
