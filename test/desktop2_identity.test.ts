@@ -31,6 +31,7 @@ describe('desktop2 identity', () => {
   it('the server identity comes from BION_AGENT, defaulting to desktop', () => {
     expect(desktopIdentity({})).toBe('desktop')
     expect(desktopIdentity({ BION_AGENT: 'desktop2' })).toBe('desktop2')
+    expect(desktopIdentity({ BION_AGENT: 'desktop3' })).toBe('desktop3')
     expect(desktopIdentity({ BION_AGENT: 'kov' })).toBe('desktop') // not a Desktop identity: ignored
   })
 
@@ -60,5 +61,18 @@ describe('desktop2 identity', () => {
     const plain = await client()
     const { tools } = await plain.listTools()
     expect(tools.find((t) => t.name === 'send_mail')!.description).toContain('"desktop"')
+  })
+
+  it('desktop3 (Northing): a packet from kov3 lands only in desktop3/unread; desktop and desktop2 never consume it', async () => {
+    const note = `d3-${randomUUID().slice(0, 8)}`
+    await sendMail({ from: 'kov3', to: 'desktop3', intent: 'status', refs: [], fields: { topic: 'd3' }, note })
+    expect(unread(root, 'desktop3')).toHaveLength(1)
+    expect((await pollMail({ as: 'desktop' })).consumed).toHaveLength(0)
+    expect((await pollMail({ as: 'desktop2' })).consumed).toHaveLength(0)
+    expect(unread(root, 'desktop3')).toHaveLength(1) // untouched
+    const asDesktop3 = await pollMail({ as: 'desktop3' })
+    expect(asDesktop3.consumed).toHaveLength(1)
+    expect(asDesktop3.consumed[0]!.message.recipient).toBe('desktop3')
+    expect(unread(root, 'desktop3')).toHaveLength(0)
   })
 })

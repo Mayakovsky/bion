@@ -8,9 +8,11 @@ import { readState, stateDir } from './agentState.js'
 // without the model in the loop: whom it reports to, a short note from its last words, the unread summary injected at a
 // session or prompt start, and a guard so one waiting prompt is reported once.
 
-/** The Desktop identity an implementer reports to: kov2 pairs with desktop2 (FX Lab), every other agent with desktop. */
+/** The Desktop identity an implementer reports to: kov2 pairs with desktop2 (FX Lab), kov3 with desktop3 (Northing), every other agent with desktop. */
 export function deskFor(agent: string): string {
-  return agent === 'kov2' ? 'desktop2' : 'desktop'
+  if (agent === 'kov2') return 'desktop2'
+  if (agent === 'kov3') return 'desktop3'
+  return 'desktop'
 }
 
 /** One line of at most `words` words: markdown marks and line breaks removed. */

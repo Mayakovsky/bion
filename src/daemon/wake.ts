@@ -144,7 +144,7 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
   const quietMs = opts.quietMs ?? 10 * 60_000
   const cap = opts.capPerHour ?? 3
   const send = opts.sendPacket ?? defaultSend
-  for (const agent of opts.agents ?? ['kov', 'kov2']) {
+  for (const agent of opts.agents ?? ['kov', 'kov2', 'kov3']) {
     const skip = (why: string) => out.push({ agent, action: 'skip', why })
     const run = ws.running[agent]
     if (run && run.exitCode === null) { skip('a wake is still running'); continue }

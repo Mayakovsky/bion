@@ -22,9 +22,10 @@ function drop(mailRoot: string, agent: string, body = '@intent directive\n@note 
 }
 
 describe('hook packets (H2/H3)', () => {
-  it('deskFor pairs kov2 with desktop2 and everyone else with desktop', () => {
+  it('deskFor pairs kov2 with desktop2, kov3 with desktop3, and everyone else with desktop', () => {
     expect(deskFor('kov')).toBe('desktop')
     expect(deskFor('kov2')).toBe('desktop2')
+    expect(deskFor('kov3')).toBe('desktop3')
   })
 
   it('shortNote keeps the last line, drops markdown, caps 20 words', () => {
