@@ -81,6 +81,8 @@ describe('bion mail send -> poll round trip (real temp mailbox root)', () => {
 
     const rendered = formatPollResult(poll)
     expect(rendered).toContain('intent=status')
+    // the summary is not in the packet file, only in the messages row: the poll output must still show it
+    expect(formatPollResult({ consumed: [{ ...poll.consumed[0]!, message: { ...poll.consumed[0]!.message, summary: 'answer kept in the summary only' } }], flagged: [] })).toContain('summary: answer kept in the summary only')
     expect(rendered).toContain('field topic=comms-pilot')
     expect(rendered).toContain(note)
 
