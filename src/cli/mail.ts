@@ -198,6 +198,8 @@ export function formatPollResult(result: PollResult): string {
     const msg = parse(c.content)
     lines.push(`[consumed] ${c.path}`)
     lines.push(`  intent=${msg.intent}`)
+    // the summary lives only in the messages row, never in the packet file: without this line a summary-only answer read as empty
+    if (c.message?.summary?.trim()) lines.push(`  summary: ${c.message.summary.trim()}`)
     if (c.task) lines.push(`  task: ${c.task.id} (${c.task.status})`)
     if (msg.refs.length) lines.push(`  refs=${msg.refs.join(',')}`)
     for (const [k, val] of Object.entries(msg.fields)) lines.push(`  field ${k}=${val}`)
