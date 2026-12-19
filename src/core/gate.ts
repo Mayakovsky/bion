@@ -12,13 +12,6 @@ import { isAsleep, patchState, readState, setState, type AgentStateFile } from '
 
 export const REASON_UNREAD = 'unread mail: poll and act'
 export const REASON_REPORT = 'send status packet (done/blocked/next)'
-/** Comms hardening H1: with nothing pending the agent does not stop, it waits for mail (the idle loop costs nothing while blocked). */
-export const REASON_WAIT_PREFIX = 'run: bion mail wait'
-export function reasonWait(agent: string): string {
-  return `${REASON_WAIT_PREFIX} ${agent} --max 540, then poll`
-}
-/** Stops in a row on the wait reason with no `bion mail wait` between them before the gate lets the agent stop (a spin guard). */
-export const WAIT_SPIN_LIMIT = 3
 
 export interface StopHookInput {
   session_id?: string
@@ -96,20 +89,14 @@ export async function gate(agent: string, input: StopHookInput, deps: GateDeps =
   }
 
   // Loop guard: the same reason twice in a row while Claude Code is already continuing from a Stop
-  // hook means the agent could not clear it; fall through to the wait rather than spin on it.
+  // hook means the agent could not clear it; let it stop rather than spin on it.
   if (reason && input.stop_hook_active && state?.gate_last_reason === reason && (state?.gate_hits ?? 0) >= 1) {
     note = `loop guard: "${reason}" twice in a row`
     reason = null
   }
 
-  // H1: nothing (more) to clear: wait for mail instead of stopping. A `bion mail wait` resets gate_hits, so the hits only
-  // add up when the agent keeps stopping without waiting; after WAIT_SPIN_LIMIT of those it may stop (the daemon backstop covers it).
-  if (!reason) {
-    const wait = reasonWait(agent)
-    const hits = state?.gate_last_reason === wait ? state.gate_hits : 0
-    if (hits < WAIT_SPIN_LIMIT) reason = wait
-    else note = `spin guard: ${hits} stops without a mail wait`
-  }
+  // Poll-only (Forces, 18 Dec; directive msg-3faebfb2, 19 Dec): with nothing pending the agent stops and goes idle. The
+  // daemon wake is the one push mechanism: mail arrives, the daemon wakes the agent, it polls once. No mail wait.
 
   if (reason) {
     patchState(agent, { gate_last_reason: reason, gate_hits: (state?.gate_last_reason === reason ? state.gate_hits : 0) + 1 }, deps.stateRoot)

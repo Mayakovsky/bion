@@ -157,7 +157,7 @@ describe('sleep flag and hook packets through the real mail path', () => {
     expect(st.turn_started).toBeTruthy()
   })
 
-  it('hook stop: a turn without a packet gets an auto status packet (last words as the note), then the wait reason', async () => {
+  it('hook stop: a turn without a packet gets an auto status packet (last words as the note), then the stop is allowed (poll-only)', async () => {
     const { runHook } = await import('../src/cli/hook.js')
     await setState('kov', 'working', { turn: true })
     const out: string[] = []
@@ -169,7 +169,7 @@ describe('sleep flag and hook packets through the real mail path', () => {
     } finally {
       ;(process.stdout as any).write = w
     }
-    expect(JSON.parse(out.join('').trim())).toEqual({ continue: true, decision: 'block', reason: 'run: bion mail wait kov --max 540, then poll' })
+    expect(JSON.parse(out.join('').trim())).toEqual({}) // poll-only: nothing pending after the auto packet, so the stop goes through
     const { listBox } = await import('../src/mailbox/mailbox.js')
     const { readFileSync } = await import('node:fs')
     expect(listBox('desktop', 'unread').map((p) => readFileSync(p, 'utf8')).join('\n')).toContain(words)
