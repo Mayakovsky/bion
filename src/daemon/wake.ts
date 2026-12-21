@@ -41,16 +41,16 @@ export function wakePrompt(agent: string): string {
 export const WAKE_ALLOWED_TOOLS = ['Bash(bion:*)', 'PowerShell(bion:*)', 'Read', 'Edit(./**)'] // Edit rules cover every file-writing tool (a Write(...) rule is ignored)
 
 /** Agents whose wakes run a whole round: every Kov (Forces, 21 Dec 2026). Folders are under the dev root; `home` is where the session starts. */
-export const FULL_WAKE_AGENTS: Record<string, { home: string; dirs: string[]; identity?: string }> = {
+export const FULL_WAKE_AGENTS: Record<string, { home: string; dirs: string[]; identity?: string; consoleTask?: string }> = {
   kov: {
-    home: 'emanate', dirs: ['bion'],
+    home: 'emanate', dirs: ['bion'], consoleTask: 'BionConsole-kov', // scripts/install-consoles.ps1; kov3's console is a standing one
     // his lane folder has no CLAUDE.md, and his memory belongs to sessions started in the dev root, so the prompt says who he is
     identity:
       `You are the original Kov: the Ghostcode lane, in the emanate folder you start in, reporting to desktop. This folder has no CLAUDE.md: ` +
       `read bion/CLAUDE.md under the dev root, and your memory index ~/.claude/projects/C--Users-kidco-dev/memory/MEMORY.md with the notes it lists for the work at hand; the standing rules in them all apply. ` +
       `emanate/fx-core, fx-lab, fx-probe and halo-fxcore are Kov2's lane and Northing is Kov3's: never act there.`,
   },
-  kov2: { home: 'kov2', dirs: ['emanate', 'bion'] }, // as his launcher, kov2.cmd
+  kov2: { home: 'kov2', dirs: ['emanate', 'bion'], consoleTask: 'BionConsole-kov2' }, // as his launcher, kov2.cmd
   kov3: { home: 'kov3', dirs: ['Northing', 'bion'] },
 }
 /** BION_WAKE_FULL=off (in .env.local, then a daemon restart) turns every full profile back to narrow. */
@@ -173,7 +173,10 @@ function defaultSpawn(agent: string, st: AgentStateFile, profile: WakeProfile, t
   const fd = openSync(log, 'a')
   try {
     writeSync(fd, headerLine(agent, task, new Date().toISOString()))
-    return Object.assign(spawn(w.cmd, w.args, { cwd: w.cwd, env: wakeEnv(agent, process.env, 'full'), stdio: ['ignore', fd, fd], windowsHide: true }), { wakeSession: id, wakeLog: log })
+    const child = spawn(w.cmd, w.args, { cwd: w.cwd, env: wakeEnv(agent, process.env, 'full'), stdio: ['ignore', fd, fd], windowsHide: true })
+    const win = FULL_WAKE_AGENTS[agent]?.consoleTask
+    if (win) execFile('schtasks', ['/run', '/tn', win], { windowsHide: true }, () => {}) // only a window: a round never depends on it
+    return Object.assign(child, { wakeSession: id, wakeLog: log })
   } finally {
     closeSync(fd) // the child has its own handle
   }
