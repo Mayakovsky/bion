@@ -110,6 +110,8 @@ repo (`~/.bion-pg`). The env files are gitignored: `.env.local` is the daemon's 
 the CLI's, `.env.owner` the migration lane's. The daemon passes none of its `BION_` settings to a session it starts, only paths.
 `scripts/logins.sh` is the one writer of the logins; `scripts/restart-daemon.ps1 -RotateLogins` gives all three new passwords in one
 restart, after which the Claude desktop app must be reopened (its mail servers read their login once, at start).
+A restart needs a yes in the agent's window, unless Desktop's mail carries `restart-grant=yes`: then `bion lane restart <agent> --grant <mail id>`
+has the daemon restart itself once no round is running (`src/daemon/restart.ts`).
 A phone push from a session is queued and the daemon sends it on its next tick.
 
 Day-to-day CLIs (`tsx src/cli/*.ts`, wired as `pnpm` scripts): `status`, `task`, `mail`, `state`,

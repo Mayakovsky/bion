@@ -17,7 +17,9 @@ import { acquireLock, releaseLock, pidfilePath } from './lock.js'
 import { heartbeatPath, writeHeartbeat, type Heartbeat } from './heartbeat.js'
 import { env } from '../env.js'
 import { createKovWatchState, kovWatchTick, type KovWatchOptions } from './kovWatch.js'
-import { createWakeState, wakeTick, type WakeOptions } from './wake.js'
+import { createWakeState, defaultSend, FULL_WAKE_AGENTS, wakeTick, type WakeOptions } from './wake.js'
+import { restartTick } from './restart.js'
+import { liveWakeRun } from '../core/wakeRecord.js'
 import { pushForces, sendOrThrow } from '../notify/push.js'
 
 // Persistent daemon — makes Bion a live process so the outbox, watchers, and (later)
@@ -109,8 +111,15 @@ export async function tick(n: number, opts: DaemonOptions = {}): Promise<Heartbe
     }
   }
   if (opts.wake) {
+    let hold = false
     try {
-      for (const d of await wakeTick(wakeState, { exec: pool(), ...opts.wake })) if (d.action !== 'skip') console.log(`[daemon] wake ${d.agent}: ${d.action} (${d.why})`)
+      const running = (): string[] => Object.keys(FULL_WAKE_AGENTS).filter((a) => liveWakeRun(a, opts.wake!.stateRoot))
+      hold = await restartTick({ exec: opts.wake.exec ?? pool(), startedAt: startedAtTs ?? new Date().toISOString(), running, send: opts.wake.sendPacket ?? defaultSend, root: opts.wake.stateRoot })
+    } catch (err) {
+      console.error('[daemon] restart check failed (tick unaffected):', (err as Error).message)
+    }
+    try {
+      for (const d of await wakeTick(wakeState, { exec: pool(), ...opts.wake, hold })) if (d.action !== 'skip') console.log(`[daemon] wake ${d.agent}: ${d.action} (${d.why})`)
     } catch (err) {
       console.error('[daemon] wake check failed (tick unaffected):', (err as Error).message)
     }
