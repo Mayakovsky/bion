@@ -267,6 +267,15 @@ export function liveNotifyLine(args: SendArgs, id: string): string | null {
   return `[${args.from}] mail ${id.slice(0, 8)} (${args.intent}): ${what}`
 }
 
+/** The phone push when the typed notify failed. In a daemon-launched round it always fails, so there the push is the normal
+ *  signal and says so; the `done` that only closes the task after the report adds nothing and is not pushed. */
+export function undeliveredPush(args: Pick<SendArgs, 'from' | 'to' | 'intent'>, id: string, env: NodeJS.ProcessEnv = process.env): { title: string; message: string; priority: number; tags: string[] } | null {
+  const what = `Mail ${id.slice(0, 8)} (${args.intent}) from ${args.from} is in the ${args.to} box`
+  if (env.BION_WAKE !== 'full') return { title: `Bion: ${args.to} was not told`, message: `${what}; the typed notify failed.`, priority: 4, tags: ['bion', 'warning'] }
+  if (args.intent === 'done') return null
+  return { title: `Bion: ${args.from} sent a ${args.intent}`, message: `${what}, from a session the daemon launched.`, priority: 4, tags: ['bion'] }
+}
+
 function liveNotifyFor(args: SendArgs, id: string) {
   const line = liveNotifyLine(args, id)
   return line ? runLiveNotify(line) : null
@@ -293,7 +302,8 @@ async function main(): Promise<void> {
           console.error(`LIVE-NOTIFY FAILED for mail ${result.message.id}: the mail is in Desktop's box but Desktop was NOT told. Retry: bion mail notify --text "${n.text}"`)
           process.exitCode = 3
           // the second leg: ids only, never the note (the push leaves this machine)
-          await pushForces({ title: `Bion: ${args.to} was not told`, message: `Mail ${result.message.id.slice(0, 8)} (${args.intent}) from ${args.from} is in the ${args.to} box; the typed notify failed.`, priority: 4, tags: ['bion', 'warning'] }, `notify:mail-undelivered:${result.message.id}`)
+          const p = undeliveredPush(args, result.message.id)
+          if (p) await pushForces(p, `notify:mail-undelivered:${result.message.id}`)
         }
       }
     }
