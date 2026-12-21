@@ -305,12 +305,12 @@ describe('pollCI — already-resolved runs are not re-fetched', () => {
   })
 })
 
-/** A REAL `gh` that never returns: node.exe copied to <dir>/gh.exe with a --require hook that blocks
- *  the event loop forever before any script runs, so execFile's own timeout is what ends the call. */
+/** A REAL `gh` that never returns: node copied to <dir>/gh (gh.exe on Windows) with a --require hook that
+ *  blocks the event loop forever before any script runs, so execFile's own timeout is what ends the call. */
 function hangingGhDir(): string {
   const dir = join(tmpdir(), `bion-hanggh-${randomUUID()}`)
   mkdirSync(dir, { recursive: true })
-  copyFileSync(process.execPath, join(dir, 'gh.exe'))
+  copyFileSync(process.execPath, join(dir, process.platform === 'win32' ? 'gh.exe' : 'gh'))
   writeFileSync(join(dir, 'hang.cjs'), 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)')
   return dir
 }
@@ -327,35 +327,43 @@ describe('pollCI — outside-call timeouts (real hung gh)', () => {
     const state = createCIPollState()
     const runs: GhRun[] = [{ databaseId: 801, conclusion: 'success', status: 'completed', headBranch: 'main' }]
     const repos = [{ name: repoName, path: '/unused' }]
+    // The proof is HOW the call ended, not how long it took: execFile sets killed=true only when its own
+    // timeout ended the child. A missing gh (ENOENT) or one that exits by itself is never killed.
+    const errors: { killed?: boolean; code?: unknown }[] = []
+    const recording = <A extends unknown[], R>(fn: (...a: A) => Promise<R>) => async (...a: A): Promise<R> => {
+      try {
+        return await fn(...a)
+      } catch (e) {
+        errors.push(e as { killed?: boolean; code?: unknown })
+        throw e
+      }
+    }
     try {
-      // Poll 1: the real fetchTestStepConclusion shells out to the hung gh.
-      process.env.PATH = `${dir};${savedPath}`
+      // Poll 1: the real fetchTestStepConclusion shells out to the hung gh. The fake's folder is the whole
+      // PATH, so a machine's real gh can never be the one that runs.
+      process.env.PATH = dir
       process.env.NODE_OPTIONS = `--require ${join(dir, 'hang.cjs').split('\\').join('/')}`
-      const t0 = Date.now()
       await pollCI(repos, state, testDeps(root), {
         pollIntervalMs: 0,
         resolveGhSlugFn: async () => 'someone/somewhere',
         fetchRecentRunsFn: async () => runs,
-        fetchTestStepConclusionFn: fetchTestStepConclusion, // real, hangs
+        fetchTestStepConclusionFn: recording(fetchTestStepConclusion), // real, hangs
         fetchFailedLogFn: async () => '',
       })
-      expect(Date.now() - t0).toBeGreaterThanOrEqual(700) // gh really hung until execFile's timeout killed it
-      expect(Date.now() - t0).toBeLessThan(8_000) // ...and the poll still finished
+      expect(errors.map((e) => e.killed)).toEqual([true]) // gh really hung until execFile's timeout killed it, and the poll still finished
       expect(state.lastPolledAt.has(repoName)).toBe(true)
       expect(state.handledRuns.has(`${repoName}:801`)).toBe(false)
       expect(await eventCount('test.passed', repoName)).toBe(0)
 
       // The list call itself hung: also contained, poll still returns.
-      const t1 = Date.now()
       await pollCI(repos, createCIPollState(), testDeps(root), {
         pollIntervalMs: 0,
         resolveGhSlugFn: async () => 'someone/somewhere',
-        fetchRecentRunsFn: fetchRecentRuns, // real, hangs
+        fetchRecentRunsFn: recording(fetchRecentRuns), // real, hangs
         fetchTestStepConclusionFn: async () => 'success',
         fetchFailedLogFn: async () => '',
       })
-      expect(Date.now() - t1).toBeGreaterThanOrEqual(700)
-      expect(Date.now() - t1).toBeLessThan(8_000)
+      expect(errors.map((e) => e.killed)).toEqual([true, true])
 
       // Poll 2: gh healthy again -> the same run is retried and handled.
       process.env.PATH = savedPath
