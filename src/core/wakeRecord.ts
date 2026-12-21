@@ -27,6 +27,8 @@ export interface WakeHold {
   task: string | null
   at: string
   by: 'session' | 'daemon'
+  /** The profile of the wake that left the work (daemon holds; absent before 21 Dec 2026, when they were narrow). */
+  profile?: WakeProfile
   why: string
 }
 export interface WakeFail {

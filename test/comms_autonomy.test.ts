@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { acquireLock, pool, query, readState } from '../src/index.js'
-import { patchState } from '../src/core/agentState.js'
+import { clearSleepFlag, patchState, setSleepFlag } from '../src/core/agentState.js'
 import { isHeld, liveWakeRun, patchWakeRecord, readWakeRecord, wakeLaneNotice } from '../src/core/wakeRecord.js'
 import { isPrimarySession } from '../src/cli/hookInput.js'
 import {
@@ -49,9 +49,51 @@ function harness(profile: 'full' | 'narrow') {
 }
 
 describe('wake profiles (Part A)', () => {
-  it('only kov3 is full; BION_WAKE_FULL=off turns it back', () => {
-    expect(['kov', 'kov2', 'kov3'].map((a) => wakeProfile(a, {}))).toEqual(['narrow', 'narrow', 'full'])
-    expect(wakeProfile('kov3', { BION_WAKE_FULL: 'off' })).toBe('narrow')
+  it('every Kov is full, no Desktop is; BION_WAKE_FULL=off turns them all back', () => {
+    const kovs = ['kov', 'kov2', 'kov3']
+    expect(kovs.map((a) => wakeProfile(a, {}))).toEqual(['full', 'full', 'full'])
+    expect(kovs.map((a) => wakeProfile(a, { BION_WAKE_FULL: 'off' }))).toEqual(['narrow', 'narrow', 'narrow'])
+    expect(['desktop', 'desktop2', 'desktop3'].map((a) => wakeProfile(a, {}))).toEqual(['narrow', 'narrow', 'narrow'])
+  })
+
+  it('each Kov has the same rails, and his own home, folders, desk and identity', () => {
+    const args = (a: string) => fullWakeCommand(a, 'sid', {}, 'C:/dev')
+    const rails = (a: string) => { const x = args(a).args; return [x.includes('--resume'), x[x.indexOf('--permission-mode') + 1], x.slice(x.indexOf('--allowedTools'))] }
+    expect(rails('kov')).toEqual(rails('kov3'))
+    expect(rails('kov2')).toEqual(rails('kov3'))
+    const place = (a: string) => { const w = args(a); return [w.cwd, ...w.args.slice(w.args.indexOf('--add-dir') + 1, w.args.indexOf('--allowedTools'))] }
+    expect(place('kov')).toEqual(['emanate', 'bion'].map((d) => join('C:/dev', d)))
+    expect(place('kov2')).toEqual(['kov2', 'emanate', 'bion'].map((d) => join('C:/dev', d)))
+    expect(fullWakePrompt('kov')).toMatch(/You are kov,.*Ghostcode.*has no CLAUDE\.md.*Kov2's lane.*--as kov`.*--to desktop --intent/s)
+    expect(fullWakePrompt('kov2')).toMatch(/You are kov2,.*Read CLAUDE\.md.*--as kov2`.*--to desktop2 --intent/s)
+  })
+
+  it('a sleep flag is absolute for a full agent: no wake and no fault for mail, a task or a dead session, also when set at the last moment', async () => {
+    const h = harness('full')
+    h.state('working', 3 * 24 * 60); drop(h.mailRoot, h.agent)
+    await query(`INSERT INTO tasks (id, title, owner, status) VALUES ($1, 'open', $2, 'in_progress')`, [`t-${randomUUID().slice(0, 8)}`, h.agent])
+    setSleepFlag(h.agent, 'test', h.stateRoot)
+    const ws = createWakeState()
+    for (let m = 0; m <= 24 * 60; m += 60) expect((await h.tick(ws, m)).why).toBe('sleep flag')
+    clearSleepFlag(h.agent, h.stateRoot)
+    const late = { preflight: async () => { setSleepFlag(h.agent, 'test', h.stateRoot); return null } }
+    expect((await h.tick(ws, 1441, late)).why).toBe('sleep flag')
+    expect([h.spawned, h.faults, h.pushes]).toEqual([0, [], []])
+    clearSleepFlag(h.agent, h.stateRoot)
+    expect((await h.tick(ws, 1442)).action).toBe('woke')
+  })
+
+  it('work held by a narrow wake is tried once by a full one, then held; a session\'s own defer still holds', async () => {
+    const h = harness('full'); h.state('waiting', 12)
+    const hold = { ids: [drop(h.mailRoot, h.agent)], task: null, at: '', by: 'daemon' as const, why: 'a wake left it as it was' }
+    patchWakeRecord(h.agent, { hold }, h.stateRoot)
+    const ws = createWakeState()
+    expect((await h.tick(ws, 0, { profileFor: () => 'narrow' })).why).toMatch(/^held/)
+    expect((await h.tick(ws, 0)).action).toBe('woke')
+    expect((await h.tick(ws, 20)).why).toMatch(/^held/)
+    patchWakeRecord(h.agent, { hold: { ...hold, by: 'session' } }, h.stateRoot)
+    expect((await h.tick(ws, 40)).why).toMatch(/^held/)
+    expect(h.spawned).toBe(1)
   })
 
   it('a full wake is a fresh session with the dev toolset, never bypass, push denied, in its home folder', () => {

@@ -11,6 +11,10 @@ import { repoPath } from '../src/paths.js'
 // itself never triggers env.ts's load early.
 config({ path: repoPath('.env.test'), override: true })
 
+// A suite run from an agent's own session must not act as that agent: BION_AGENT outranks the agent a hook test names, and the
+// other two decide whether hooks act at all (src/cli/hookInput.ts).
+for (const k of ['BION_AGENT', 'BION_WAKE', 'CLAUDE_CODE_ENTRYPOINT']) delete process.env[k]
+
 // Agent state files (src/core/agentState.ts) go to a throwaway dir, never the real .bion/state/.
 if (!process.env.BION_STATE_DIR) process.env.BION_STATE_DIR = mkdtempSync(join(tmpdir(), 'bion-state-'))
 
