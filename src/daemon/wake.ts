@@ -8,7 +8,7 @@ import { recordEvent } from '../core/events.js'
 import { deskFor } from '../core/hookPackets.js'
 import { headerLine, lastResult, plainText, wakeLogDir } from '../core/wakeLog.js'
 import { adoptWorkingWindow, claimLane, laneHolder, releaseRound, tag } from '../core/lane.js'
-import { isHeld, liveWakeRun, patchWakeRecord, readWakeRecord, type WakeProfile, type WakeRun } from '../core/wakeRecord.js'
+import { isHeld, liveWakeRun, patchWakeRecord, readWakeRecord, standingParks, type WakeProfile, type WakeRun } from '../core/wakeRecord.js'
 import { env as bionEnv } from '../env.js'
 import { listBox } from '../mailbox/mailbox.js'
 import { pushForces } from '../notify/push.js'
@@ -27,6 +27,7 @@ const execFileAsync = promisify(execFile)
 //   - kov, kov2 and kov3 have the `full` profile: a wake is a whole working round (fresh session, dev toolset, hours). Any other agent is `narrow`.
 //   - Every full wake streams its transcript to .bion/wake (wakeLog.ts); `bion watch <agent>` shows it live.
 //   - A wake that ends with the same work pending is not repeated: the work is held until something else arrives (wakeRecord.ts).
+//   - A task a round parks (`bion task park`) wakes nothing until its stated time or new mail (Desktop, msg 13e8bdfe).
 //   - A wake that breaks is retried after 15 min, 1 h, then every 3 h. FAULT, cap and failure also push to Forces's phone.
 
 export const WAKE_PROMPT = 'bion: poll mail and act'
@@ -68,7 +69,7 @@ export function fullWakePrompt(agent: string): string {
     `${WAKE_PROMPT}. You are ${agent}, launched by the Bion daemon for a full unattended round: nobody is at the keyboard, and a question on screen reaches no one. ` +
     `${FULL_WAKE_AGENTS[agent]?.identity ?? 'Read CLAUDE.md for who you are and your standing rules; they all apply.'} Check the time first and obey any stop time or hold in your directives: past a stop time you do no work, you say so by mail. ` +
     `Look at \`git status\` in your repos before editing: uncommitted work may be a round that was cut off, or someone else's. ` +
-    `Then run \`bion mail poll --as ${agent}\`, carry out each directive, and also any open task of yours that an earlier session left unfinished and nothing puts on hold. ` +
+    `Then run \`bion mail poll --as ${agent}\`, carry out each directive, and also any open task of yours that an earlier session left unfinished and nothing puts on hold. When you leave a task open on purpose until a later time or event, park it so the daemon does not wake you for it: \`bion task park <task id> --until <HH:MM> --why "<what it waits for>"\` (no --until: until new mail). ` +
     `Many old tasks were finished but never closed: look for the report before you take one up, and do not restart one untouched for over 3 days; name it to your desk instead. ` +
     `If you need an answer or a person, send \`bion mail send --from ${agent} --to ${deskFor(agent)} --intent question\` (or blocked) and stop. ` +
     `You may not push or use gh; when a directive approves one, ask the window for it: \`bion lane ask ${agent} --action "git push origin main" --in <repo> --why "<who approved it, and why>"\` (a gh command and restart-daemon work the same way), say so in your report, and go on. ` +
@@ -263,22 +264,24 @@ async function defaultNotify(line: string): Promise<void> {
   liveNotifyTextDetached(line)
 }
 
-async function openTask(agent: string, exec: Executor | undefined): Promise<string | null> {
-  if (!exec) return null
-  const r = await exec.query<{ id: string }>(`SELECT id FROM tasks WHERE owner = $1 AND status IN ('claimed','in_progress') ORDER BY updated DESC LIMIT 1`, [agent])
-  return r.rows[0]?.id ?? null
+/** Open tasks of `agent`, newest first, without the ones a round has parked (wakeRecord.ts: parkTask). */
+async function openTasks(agent: string, exec: Executor | undefined, where: { stateRoot?: string; mailRoot?: string }, now: number, sql = ''): Promise<string[]> {
+  if (!exec) return []
+  const r = await exec.query<{ id: string }>(`SELECT t.id FROM tasks t WHERE t.owner = $1 AND t.status IN ('claimed','in_progress')${sql} ORDER BY t.updated DESC`, [agent])
+  const ids = r.rows.map((x) => x.id)
+  const all = sql ? (await exec.query<{ id: string }>(`SELECT id FROM tasks WHERE owner = $1 AND status IN ('claimed','in_progress')`, [agent])).rows.map((x) => x.id) : ids
+  const parked = standingParks(agent, unreadIds(agent, where.mailRoot), where.stateRoot, now, all)
+  return ids.filter((id) => !parked.has(id))
 }
 
-/** rule C: an open task of `agent` with no packet from it since the task last changed (a task without a report) */
-async function taskWithoutReport(agent: string, exec: Executor | undefined): Promise<string | null> {
-  if (!exec) return null
-  const r = await exec.query<{ id: string }>(
-    `SELECT t.id FROM tasks t WHERE t.owner = $1 AND t.status IN ('claimed','in_progress')
-       AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.sender = $1 AND m.ts >= t.updated)
-     ORDER BY t.updated DESC LIMIT 1`,
-    [agent],
-  )
-  return r.rows[0]?.id ?? null
+async function openTask(agent: string, exec: Executor | undefined, where: { stateRoot?: string; mailRoot?: string } = {}, now = Date.now()): Promise<string | null> {
+  return (await openTasks(agent, exec, where, now))[0] ?? null
+}
+
+/** rule C: an open task of `agent` with no packet from it since the task last changed (a task without a report); parked ones excepted */
+async function taskWithoutReport(agent: string, exec: Executor | undefined, where: { stateRoot?: string; mailRoot?: string } = {}, now = Date.now()): Promise<string | null> {
+  const sql = ` AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.sender = $1 AND m.ts >= t.updated)`
+  return (await openTasks(agent, exec, where, now, sql))[0] ?? null
 }
 
 const unreadIds = (agent: string, mailRoot?: string): string[] => {
@@ -309,7 +312,7 @@ async function faultCheck(ws: WakeState, agent: string, st: AgentStateFile | nul
   const q = st && !isAsleep(agent, opts.stateRoot) ? quietSince(st, profile, opts.staleMs ?? 90 * 60_000, now) : null
   const idle = !!q && now - q.at > faultMs
   const unread = idle ? unreadIds(agent, opts.mailRoot).length : 0
-  const task = idle ? await taskWithoutReport(agent, opts.exec).catch(() => null) : null
+  const task = idle ? await taskWithoutReport(agent, opts.exec, opts, now).catch(() => null) : null
   if (!idle || (!unread && !task)) {
     ws.fault[agent] = ''
     return null
@@ -342,7 +345,7 @@ async function recordFailure(agent: string, why: string, opts: WakeOptions, now:
 
 /** Settle a wake that has ended: a failure backs off; one that left the same work pending holds it. */
 async function settle(agent: string, run: WakeRun, child: WakeChild | null, opts: WakeOptions, now: number): Promise<string | null> {
-  const ids = unreadIds(agent, opts.mailRoot), task = await openTask(agent, opts.exec).catch(() => run.task)
+  const ids = unreadIds(agent, opts.mailRoot), task = await openTask(agent, opts.exec, opts, now).catch(() => run.task)
   releaseRound(agent, opts.stateRoot)
   // no child: it ended while the daemon was down. A full wake that finished left its JSON result in the log; without one it was cut off
   const failure = child ? wakeFailure(child) : run.log ? (hasResult(run.log) ? wakeFailure({ exitCode: 0, wakeLog: run.log }) : 'cut off by a daemon restart or reboot') : null
@@ -388,7 +391,7 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
     // task it is the intended idle (the agent waits for Desktop's answer)
     // (a wait lasts minutes; for a full-profile agent one that is half an hour old is a dead session, not an intended idle)
     const inWait = st?.state === 'waiting-mail' && !(profile === 'full' && now - new Date(st.since).getTime() > 30 * 60_000)
-    const task = !st || inWait ? null : await openTask(agent, opts.exec)
+    const task = !st || inWait ? null : await openTask(agent, opts.exec, opts, now)
     const rec = readWakeRecord(agent, opts.stateRoot)
     // what a narrow wake could not do is no reason to keep a full one from it
     const outgrown = profile === 'full' && rec.hold?.by === 'daemon' && rec.hold.profile !== 'full'

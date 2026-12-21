@@ -36,10 +36,22 @@ export interface WakeFail {
   until: string
   why: string
 }
+/**
+ * A task a round parked on purpose (Desktop, 21 Dec 2026, msg 13e8bdfe): it triggers no wake and no FAULT until its unblock
+ * event, a time (`until`), or mail that was not in the box when it was parked. The task stays open in the database.
+ */
+export interface TaskPark {
+  until: string | null
+  why: string
+  at: string
+  /** Unread mail at park time: it does not unpark (a deferred packet is not news). */
+  ids: string[]
+}
 export interface WakeRecord {
   run?: WakeRun
   hold?: WakeHold
   fail?: WakeFail
+  parked?: Record<string, TaskPark>
 }
 
 const path = (agent: string, root?: string): string => join(stateDir(root), `${agent}.wake.json`)
@@ -86,6 +98,63 @@ export function liveWakeRun(agent: string, root?: string, now = Date.now(), aliv
   if (!run) return null
   if (now - new Date(run.startedAt).getTime() > run.maxRunMs + 10 * 60_000) return null
   return alive(run.pid) ? run : null
+}
+
+/** Park `task`: no wake or FAULT for it until `until` (if given) or new mail. */
+export function parkTask(agent: string, task: string, p: { until: Date | null; why: string; ids: string[] }, root?: string, now = Date.now()): TaskPark {
+  const park: TaskPark = { until: p.until ? p.until.toISOString() : null, why: p.why, at: new Date(now).toISOString(), ids: [...p.ids].sort() }
+  patchWakeRecord(agent, { parked: { ...(readWakeRecord(agent, root).parked ?? {}), [task]: park } }, root)
+  return park
+}
+
+export function unparkTask(agent: string, task: string, root?: string): boolean {
+  const parked = { ...(readWakeRecord(agent, root).parked ?? {}) }
+  if (!(task in parked)) return false
+  delete parked[task]
+  patchWakeRecord(agent, { parked: Object.keys(parked).length ? parked : undefined }, root)
+  return true
+}
+
+/** Why a park has ended, or null while it stands. */
+export function parkEnded(p: TaskPark, unread: string[], now = Date.now()): string | null {
+  if (p.until && now >= new Date(p.until).getTime()) return `its time came (${p.until})`
+  const fresh = unread.find((id) => !p.ids.includes(id))
+  return fresh ? `new mail (${fresh.slice(0, 8)})` : null
+}
+
+/**
+ * The parks still standing. Ended ones are dropped from the record, and so are parks on tasks no longer open
+ * (`open` given): a closed task needs no park.
+ */
+export function standingParks(agent: string, unread: string[], root?: string, now = Date.now(), open?: string[]): Set<string> {
+  const rec = readWakeRecord(agent, root)
+  const parked = rec.parked
+  if (!parked) return new Set()
+  const keep: Record<string, TaskPark> = {}
+  let woke = false // a park whose event came: a hold on that task (a wake that left it as it was) must not swallow the event
+  for (const [task, p] of Object.entries(parked)) {
+    if (open && !open.includes(task)) continue
+    if (parkEnded(p, unread, now)) { if (rec.hold?.task === task) woke = true; continue }
+    keep[task] = p
+  }
+  if (Object.keys(keep).length !== Object.keys(parked).length) {
+    patchWakeRecord(agent, { parked: Object.keys(keep).length ? keep : undefined, ...(woke ? { hold: undefined } : {}) }, root)
+  }
+  return new Set(Object.keys(keep))
+}
+
+/** `HH:MM` (local, the next one to come), or any date string Date parses. */
+export function parseUntil(s: string, now = Date.now()): Date {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(s.trim())
+  if (m) {
+    const d = new Date(now)
+    d.setHours(Number(m[1]), Number(m[2]), 0, 0)
+    if (d.getTime() <= now) d.setDate(d.getDate() + 1)
+    return d
+  }
+  const d = new Date(s)
+  if (Number.isNaN(d.getTime())) throw new Error(`--until: "${s}" is neither HH:MM nor a date`)
+  return d
 }
 
 /** True when everything pending now was already pending when the hold was set. New mail, or another task, ends it. */
