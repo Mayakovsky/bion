@@ -5,10 +5,12 @@ import { gate } from '../core/gate.js'
 import { deskFor, fieldValue, firstNotice, lastAssistantText, shortNote, statusFields, unreadInjection } from '../core/hookPackets.js'
 import { isPrimarySession, readHookInput, resolveAgent, str } from './hookInput.js'
 import { sendMail } from './mail.js'
-import { wakeLaneNotice } from '../core/wakeRecord.js'
+import { callerFromEnv, claimLane, heldByOther, laneNews, pruneSessions, releaseLane, tag } from '../core/lane.js'
 
 // `bion hook <event> <agent>`: the Claude Code hooks of the comms hardening (BION-COMMS-HARDENING-KOV-directive.md, 8 Dec 2026).
 // Nothing here relies on the model remembering a rule:
+// Two sessions of one agent can be open (core/lane.ts): a session that does not hold the lane records its own state and is told what the
+// holder is doing; it sends no packet, is not gated, and is given no mail.
 //   session-start  state up, the session's folder kept for a daemon wake, unread mail injected into the context (H3)
 //   prompt         state working (a new turn), unread mail injected (H3)
 //   notify         Claude Code waits on a person (permission, idle prompt, input): a status packet to Desktop at once (H2)
@@ -20,20 +22,18 @@ import { wakeLaneNotice } from '../core/wakeRecord.js'
 const EVENTS = ['session-start', 'prompt', 'notify', 'stop', 'stop-failure', 'session-end'] as const
 type HookEvent = (typeof EVENTS)[number]
 
-async function status(agent: string, note: string, extra: Record<string, string> = {}): Promise<boolean> {
+async function status(agent: string, note: string, session?: string, extra: Record<string, string> = {}): Promise<boolean> {
   // `at` makes each packet unique: Bion drops a packet identical to an earlier one, and "session ended: other" repeats word for word
-  const args = { from: agent, to: deskFor(agent), intent: 'status', refs: [], fields: { ...statusFields(agent), ...extra, at: new Date().toISOString() }, note: shortNote(note) || 'status' }
+  const args = { from: agent, to: deskFor(agent), intent: 'status', refs: [], fields: { ...statusFields(agent), ...extra, 'sent-by': tag(agent, callerFromEnv(process.env, session)), at: new Date().toISOString() }, note: shortNote(note) || 'status' }
   const r = await sendMail(args) // hook packets never live-notify (Desk 11 Dec spec, rule A)
   return !!r.message?.id
 }
 
-function inject(event: string, text: string | null): void {
-  if (text) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: event, additionalContext: text } }) + '\n')
-}
-
-/** What a session is told at its start and at each prompt: that a daemon wake holds its lane, else its unread mail. */
-function laneContext(agent: string): string | null {
-  return (process.env.BION_WAKE === 'full' ? null : wakeLaneNotice(agent)) ?? unreadInjection(agent)
+/** What a session is told at its start and at each prompt: a window, what the round did or asks (the person sees that too); the holder, its unread mail. */
+function inject(event: string, agent: string, session: string | undefined): void {
+  const news = callerFromEnv(process.env, session ?? '-')!.kind === 'window' ? laneNews(agent, session) : null
+  const text = [news?.context, heldByOther(agent, session) ? null : unreadInjection(agent)].filter(Boolean).join('\n')
+  if (text) process.stdout.write(JSON.stringify({ ...(news ? { systemMessage: news.person } : {}), hookSpecificOutput: { hookEventName: event, additionalContext: text } }) + '\n')
 }
 
 export async function runHook(event: HookEvent, argAgent: string, hook: Record<string, unknown>): Promise<void> {
@@ -41,48 +41,61 @@ export async function runHook(event: HookEvent, argAgent: string, hook: Record<s
   const session = str(hook.session_id)
   const cwd = str(hook.cwd)
   const exec = (await import('../db/pool.js')).pool()
+  const me = callerFromEnv(process.env, session)
+  // a prompt is the start of work; a round holds from its launch. An opened window nobody has typed in holds nothing
+  if (me && (event === 'prompt' || (event === 'session-start' && me.kind === 'round'))) { try { claimLane(agent, me) } catch { /* busy: the first tool call tries again */ } }
+  const other = !!heldByOther(agent, session)
   switch (event) {
     case 'session-start': {
       await setState(agent, 'up', { session, cwd, why: `session start (${str(hook.source) ?? 'startup'})`, turn: true, exec })
-      if (cwd) patchState(agent, { session_cwd: cwd })
-      inject('SessionStart', laneContext(agent))
+      if (cwd && !other) patchState(agent, { session_cwd: cwd })
+      pruneSessions(agent)
+      inject('SessionStart', agent, session)
       return
     }
     case 'prompt': {
       await setState(agent, 'working', { session, cwd, why: 'prompt', turn: true, exec })
-      inject('UserPromptSubmit', laneContext(agent))
+      inject('UserPromptSubmit', agent, session)
       return
     }
     case 'notify': {
       const kind = str(hook.notification_type) ?? 'notification'
       const message = str(hook.message) ?? ''
       await setState(agent, 'waiting', { session, cwd, why: `${kind}: ${fieldValue(message, 80)}`, exec })
-      if (firstNotice(agent, `${kind}:${message}`)) await status(agent, `waiting: ${kind}`, { prompt: fieldValue(message) || kind })
+      if (other) return
+      if (kind === 'idle_prompt') releaseLane(agent, session) // the turn is over, also when it was interrupted (no Stop hook then)
+      if (firstNotice(agent, `${kind}:${message}`)) await status(agent, `waiting: ${kind}`, session, { prompt: fieldValue(message) || kind })
       return
     }
     case 'stop': {
-      // a daemon round holds this agent's lane and its mail: the gate must not order this session to poll what it was told to leave
-      if (process.env.BION_WAKE !== 'full' && wakeLaneNotice(agent)) {
+      // another session holds this agent's lane and its mail: the gate must not order this one to poll what it was told to leave
+      if (other) {
+        await setState(agent, 'idle', { session, cwd, why: 'turn ended; another session holds the lane', exec })
         process.stdout.write('{}\n')
         return
       }
       const d = await gate(agent, { session_id: session, cwd, stop_hook_active: hook.stop_hook_active === true }, {
         exec,
-        autoReport: () => status(agent, lastAssistantText(hook) || 'turn ended'),
+        autoReport: () => status(agent, lastAssistantText(hook) || 'turn ended', session),
       })
+      if (!d.reason) releaseLane(agent, session)
       process.stdout.write(JSON.stringify(d.output) + '\n')
       return
     }
     case 'stop-failure': {
       const why = str(hook.error) ?? str(hook.error_details) ?? str(hook.reason) ?? 'unknown'
       await setState(agent, 'waiting', { session, cwd, why: `error: ${fieldValue(why, 80)}`, exec })
-      await status(agent, `error: ${why}`, { error: fieldValue(why) })
+      if (other) return
+      releaseLane(agent, session)
+      await status(agent, `error: ${why}`, session, { error: fieldValue(why) })
       return
     }
     case 'session-end': {
       const why = str(hook.reason) ?? 'other'
       await setState(agent, 'down', { session, cwd, why: `session ended: ${why}`, exec })
-      await status(agent, `session ended: ${why}`)
+      if (other) return
+      releaseLane(agent, session, { force: true })
+      await status(agent, `session ended: ${why}`, session)
       return
     }
   }
