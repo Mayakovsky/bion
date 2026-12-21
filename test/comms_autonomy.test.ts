@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { acquireLock, pool, query, readState } from '../src/index.js'
 import { clearSleepFlag, patchState, setSleepFlag } from '../src/core/agentState.js'
-import { isHeld, liveWakeRun, patchWakeRecord, readWakeRecord } from '../src/core/wakeRecord.js'
+import { isHeld, liveWakeRun, parkEnded, parkTask, parseUntil, patchWakeRecord, readWakeRecord, standingParks } from '../src/core/wakeRecord.js'
 import { laneNews } from '../src/core/lane.js'
 import { isPrimarySession } from '../src/cli/hookInput.js'
 import {
@@ -190,6 +190,64 @@ describe('no futile wakes (Part B)', () => {
   it('isHeld: fewer packets stay held; a new packet or another task ends it', () => {
     const hold = { ids: ['a', 'b'], task: 't1', at: '', by: 'session' as const, why: '' }
     expect([isHeld(hold, ['a'], null), isHeld(hold, ['a', 'b'], 't1'), isHeld(hold, ['a', 'c'], null), isHeld(hold, ['a'], 't2'), isHeld(undefined, [], null)]).toEqual([true, true, false, false, false])
+  })
+})
+
+describe('parked tasks (Desktop, msg 13e8bdfe)', () => {
+  const openTask = async (agent: string) => {
+    const id = `t-${randomUUID().slice(0, 8)}`
+    await query(`INSERT INTO tasks (id, title, owner, status) VALUES ($1, 'open', $2, 'in_progress')`, [id, agent])
+    return id
+  }
+
+  it("today's churn: a round that read its mail and parked its two tasks until 22:50 is not woken until then, with no FAULT; then once", async () => {
+    const h = harness('full'); h.state('idle', 12)
+    const r8 = await openTask(h.agent), r9 = await openTask(h.agent)
+    const until = new Date(Date.now() + 7 * 60 * MIN)
+    for (const t of [r8, r9]) parkTask(h.agent, t, { until, why: 'run line after the 22:50 fetch', ids: [] }, h.stateRoot)
+    patchWakeRecord(h.agent, { hold: { ids: [], task: r9, at: '', by: 'daemon', profile: 'full', why: 'a wake left it as it was' } }, h.stateRoot)
+    const ws = createWakeState()
+    for (let m = 0; m < 7 * 60; m += 5) expect((await h.tick(ws, m)).why).toBe('nothing pending')
+    expect([h.spawned, h.faults, h.pushes]).toEqual([0, [], []])
+    expect((await h.tick(ws, 7 * 60 + 1)).action).toBe('woke') // the hold on r9 does not swallow the park's end
+    expect(h.spawned).toBe(1)
+    expect(readWakeRecord(h.agent, h.stateRoot).parked).toBeUndefined()
+  })
+
+  it('new mail ends a park; mail already in the box when it was parked does not; no --until means until mail', async () => {
+    const h = harness('full'); h.state('idle', 12)
+    const old = drop(h.mailRoot, h.agent)
+    const t = await openTask(h.agent)
+    parkTask(h.agent, t, { until: null, why: 'waits on Desktop', ids: [old] }, h.stateRoot)
+    patchWakeRecord(h.agent, { hold: { ids: [old], task: null, at: '', by: 'session', why: 'deferred' } }, h.stateRoot)
+    const ws = createWakeState()
+    for (let m = 0; m <= 24 * 60; m += 60) expect((await h.tick(ws, m)).why).toMatch(/^held/)
+    expect(h.spawned).toBe(0)
+    drop(h.mailRoot, h.agent)
+    expect((await h.tick(ws, 24 * 60 + 1)).action).toBe('woke')
+    expect(readWakeRecord(h.agent, h.stateRoot).parked).toBeUndefined()
+  })
+
+  it('only the parked task is skipped: another open task still wakes; a closed task loses its park', async () => {
+    const h = harness('full'); h.state('idle', 12)
+    const a = await openTask(h.agent)
+    parkTask(h.agent, a, { until: null, why: 'x', ids: [] }, h.stateRoot)
+    expect((await h.tick(createWakeState(), 0)).why).toBe('nothing pending')
+    const b = await openTask(h.agent)
+    const d = await h.tick(createWakeState(), 1)
+    expect([d.action, d.why.includes(b), d.why.includes(a)]).toEqual(['woke', true, false])
+    await query(`UPDATE tasks SET status = 'done' WHERE id = $1`, [a])
+    standingParks(h.agent, [], h.stateRoot, Date.now(), [b])
+    expect(readWakeRecord(h.agent, h.stateRoot).parked).toBeUndefined()
+  })
+
+  it('parseUntil: HH:MM is the next one to come; parkEnded names its event', () => {
+    const now = new Date(2026, 11, 21, 15, 20).getTime()
+    expect(parseUntil('22:50', now).getTime()).toBe(new Date(2026, 11, 21, 22, 50).getTime())
+    expect(parseUntil('08:00', now).getTime()).toBe(new Date(2026, 11, 22, 8, 0).getTime())
+    expect(() => parseUntil('soon', now)).toThrow(/HH:MM/)
+    const p = { until: new Date(now + MIN).toISOString(), why: '', at: '', ids: ['a'] }
+    expect([parkEnded(p, ['a'], now), parkEnded(p, ['a', 'bbbbbbbbbb'], now), parkEnded(p, [], now + MIN)]).toEqual([null, 'new mail (bbbbbbbb)', `its time came (${p.until})`])
   })
 })
 
