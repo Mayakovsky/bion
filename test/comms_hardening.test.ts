@@ -193,31 +193,31 @@ describe('daemon wake (H5)', () => {
     return { stateRoot, mailRoot, spawned, sent, faults, opts }
   }
 
-  it('wakes an agent idle over 10 min with unread mail; logs agent.wake; Desktop gets "woke"', async () => {
+  it('wakes an agent idle over 2 min with unread mail; logs agent.wake; Desktop gets "woke"', async () => {
     const h = harness()
     const agent = `w-${randomUUID().slice(0, 6)}`
-    base(h.stateRoot, agent, 'idle', 12)
+    base(h.stateRoot, agent, 'idle', 3)
     drop(h.mailRoot, agent)
     const d = await wakeTick(createWakeState(), { ...h.opts, agents: [agent] })
     expect(d[0]!.action).toBe('woke')
     expect(h.spawned).toEqual([agent])
-    expect(h.sent[0]).toMatch(new RegExp(`^${agent} status woke ${agent}: idle 12 min, unread 1`))
+    expect(h.sent[0]).toMatch(new RegExp(`^${agent} status woke ${agent}: idle 3 min, unread 1`))
     const ev = await query(`SELECT 1 FROM events WHERE kind = 'agent.wake' AND payload->>'agent' = $1`, [agent])
     expect(ev.rows.length).toBe(1)
   })
 
-  it('never wakes: working, quiet under 10 min, sleep flag, nothing pending, waiting-mail with only an open task', async () => {
+  it('never wakes: working, quiet under 2 min, sleep flag, nothing pending, waiting-mail with only an open task', async () => {
     const h = harness()
     const ids = Array.from({ length: 5 }, () => `w-${randomUUID().slice(0, 6)}`)
     base(h.stateRoot, ids[0]!, 'working', 30); drop(h.mailRoot, ids[0]!)
-    base(h.stateRoot, ids[1]!, 'idle', 5); drop(h.mailRoot, ids[1]!)
+    base(h.stateRoot, ids[1]!, 'idle', 1); drop(h.mailRoot, ids[1]!)
     base(h.stateRoot, ids[2]!, 'idle', 30); drop(h.mailRoot, ids[2]!); setSleepFlag(ids[2]!, 't', h.stateRoot)
     base(h.stateRoot, ids[3]!, 'idle', 30)
     base(h.stateRoot, ids[4]!, 'waiting-mail', 30)
     await query(`INSERT INTO tasks (id, title, owner, status) VALUES ($1, 'open', $2, 'in_progress')`, [`t-${randomUUID().slice(0, 8)}`, ids[4]])
     const d = await wakeTick(createWakeState(), { ...h.opts, agents: ids })
     expect(d.map((x) => x.action)).toEqual(['skip', 'skip', 'skip', 'skip', 'skip'])
-    expect(d.map((x) => x.why)).toEqual(['state working', 'quiet 300 s', 'sleep flag', 'nothing pending', 'nothing pending'])
+    expect(d.map((x) => x.why)).toEqual(['state working', 'quiet 60 s', 'sleep flag', 'nothing pending', 'nothing pending'])
     expect(h.spawned).toEqual([])
   })
 

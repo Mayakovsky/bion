@@ -159,7 +159,7 @@ describe('wake profiles (Part A)', () => {
   it('ordinary mail to a full agent raises no fault or push: the wake handles it', async () => {
     const h = harness('full'); h.state('idle', 7); drop(h.mailRoot, h.agent)
     await h.tick(createWakeState(), 0)
-    expect([h.faults, h.pushes, h.spawned]).toEqual([[], [], 0])
+    expect([h.faults, h.pushes, h.spawned]).toEqual([[], [], 1])
   })
 })
 
