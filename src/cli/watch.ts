@@ -4,9 +4,9 @@ import { isAsleep, readState, unreadCount } from '../core/agentState.js'
 import { LineTail, newestLog, parseLine, readResult, wakeLogDir, type WakeLogLine } from '../core/wakeLog.js'
 import { liveWakeRun, readWakeRecord } from '../core/wakeRecord.js'
 
-// `bion watch <agent>`: one standing console per Kov (Forces, 21 Dec 2026). It shows the agent's daemon-launched rounds as they run
+// `bion watch <agent> [--once]`: a console per Kov (Forces, 21 Dec 2026): kov3's stands; kov's and kov2's open for a round and close with it (--once). It shows the agent's daemon-launched rounds as they run
 // and an idle banner between them. It only reads files: closing it, or restarting the daemon, changes nothing for either side.
-// scripts/open-consoles.ps1 opens the three at logon.
+// scripts/install-consoles.ps1 sets them up.
 
 const C = { dim: '\x1b[90m', red: '\x1b[31m', green: '\x1b[32m', yellow: '\x1b[33m', cyan: '\x1b[36m', bold: '\x1b[1m', off: '\x1b[0m' }
 
@@ -97,8 +97,8 @@ export function banner(agent: string, text: string): string {
 
 const cap = (a: string): string => a[0]!.toUpperCase() + a.slice(1)
 
-/** The viewer: each tick prints what is new. */
-export function watch(agent: string, out: (s: string) => void = (s) => void process.stdout.write(s), opts: ViewOptions = {}): { tick: () => void } {
+/** The viewer: each tick prints what is new and says whether a round is running. */
+export function watch(agent: string, out: (s: string) => void = (s) => void process.stdout.write(s), opts: ViewOptions = {}): { tick: () => boolean } {
   let tail: LineTail | null = null
   let shown = ''
   let title = ''
@@ -117,7 +117,19 @@ export function watch(agent: string, out: (s: string) => void = (s) => void proc
       if (v.running) shown = ''
       else if (v.banner !== shown) { shown = v.banner; out(banner(agent, v.banner)) }
       setTitle(`${cap(agent)}: ${v.running ? 'working' : 'idle'}`)
+      return v.running
     },
+  }
+}
+
+/** --once: true when the window should close: `lingerMs` after its round ended, or `waitMs` after opening if none began. */
+export function onceClock(lingerMs = 20_000, waitMs = 60_000): (running: boolean, now: number) => boolean {
+  let from: number | null = null
+  let ran = false
+  return (running, now) => {
+    if (running) { ran = true; from = null; return false } // also a next round that begins while the window lingers
+    from ??= now
+    return now - from >= (ran ? lingerMs : waitMs)
   }
 }
 
@@ -125,13 +137,14 @@ const isMain = !!process.argv[1] && resolve(process.argv[1]) === resolve(fileURL
 if (isMain) {
   const agent = process.argv[2] ?? ''
   if (!/^kov\d*$/.test(agent)) {
-    console.error('usage: bion watch <kov|kov2|kov3>')
+    console.error('usage: bion watch <kov|kov2|kov3> [--once]')
     process.exit(1)
   }
   const w = watch(agent)
+  const over = process.argv.includes('--once') ? onceClock() : () => false
   process.stdout.write(`${C.dim}${cap(agent)}'s rounds, live. View only: closing this window does not stop a round. Reopen: bion watch ${agent}${C.off}\n`)
   const tick = (): void => {
-    try { w.tick() } catch (err) { process.stdout.write(`${C.red}viewer: ${(err as Error).message}${C.off}\n`) }
+    try { if (over(w.tick(), Date.now())) process.exit(0) } catch (err) { process.stdout.write(`${C.red}viewer: ${(err as Error).message}${C.off}\n`) }
   }
   tick()
   setInterval(tick, 1000)

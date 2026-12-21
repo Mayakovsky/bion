@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { setSleepFlag } from '../src/core/agentState.js'
 import { headerLine, lastResult, LineTail, newestLog, readResult } from '../src/core/wakeLog.js'
 import { patchWakeRecord } from '../src/core/wakeRecord.js'
-import { clean, render, view, watch } from '../src/cli/watch.js'
+import { clean, onceClock, render, view, watch } from '../src/cli/watch.js'
 
 // Wake visibility (Forces, 21 Dec 2026): transcripts plus one viewer console per Kov. No database.
 
@@ -93,6 +93,15 @@ describe('the console', () => {
     expect(opened).not.toMatch(/old round/)
     appendFileSync(l.start('17-00'), say('quick round') + done); l.end()
     expect(l.tick()).toMatch(/quick round/)
+  })
+
+  it('a one-round window closes 20 s after its round, not during the next one, and after a minute if none began', () => {
+    const over = onceClock()
+    expect([over(false, 0), over(true, 5_000), over(true, 900_000), over(false, 901_000), over(false, 920_000)]).toEqual([false, false, false, false, false])
+    expect(over(true, 920_500)).toBe(false)
+    expect([over(false, 930_000), over(false, 949_000), over(false, 950_000)]).toEqual([false, false, true])
+    const none = onceClock()
+    expect([none(false, 0), none(false, 59_000), none(false, 60_000)]).toEqual([false, false, true])
   })
 
   it('says why it is idle: mail waiting, held, failed, asleep', () => {

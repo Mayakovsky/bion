@@ -1,11 +1,18 @@
-# install-consoles.ps1: the BionConsoles task opens the viewer consoles at logon, on the desktop. It is separate from the daemon:
-# restarting either leaves the other alone. Remove: Unregister-ScheduledTask -TaskName BionConsoles -Confirm:$false
+# install-consoles.ps1: the tasks that put the viewer consoles on the desktop (Forces, 21 Dec 2026). BionConsoles: kov3's standing one,
+# at logon. BionConsole-kov and BionConsole-kov2: no trigger; the daemon runs them when a round starts, and the window closes with the
+# round. Tasks, because they reach the desktop from any session, and restarting the daemon leaves the windows alone.
+# Remove: Get-ScheduledTask BionConsole* | Unregister-ScheduledTask -Confirm:$false
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$action = New-ScheduledTaskAction -Execute (Get-Command powershell).Source -WorkingDirectory $repo `
-  -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot 'open-consoles.ps1')`""
+function Action([string]$more) {
+  New-ScheduledTaskAction -Execute conhost.exe -WorkingDirectory $repo `
+    -Argument "`"$((Get-Command powershell).Source)`" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$(Join-Path $PSScriptRoot 'open-consoles.ps1')`" $more"
+}
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
-Register-ScheduledTask -TaskName 'BionConsoles' -Action $action -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME) `
+Register-ScheduledTask -TaskName 'BionConsoles' -Action (Action '-Agents kov3') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME) `
   -Principal $principal -Settings $settings -Force | Out-Null
-Write-Output "[install-consoles] BionConsoles registered: at logon, $((Get-ScheduledTask BionConsoles).Principal.LogonType). Open now: schtasks /run /tn BionConsoles"
+foreach ($a in 'kov', 'kov2') {
+  Register-ScheduledTask -TaskName "BionConsole-$a" -Action (Action "-Agents $a -Once") -Principal $principal -Settings $settings -Force | Out-Null
+}
+Write-Output "[install-consoles] BionConsoles registered (at logon), BionConsole-kov and -kov2 (on demand): $((Get-ScheduledTask BionConsoles).Principal.LogonType). Open now: schtasks /run /tn BionConsoles"

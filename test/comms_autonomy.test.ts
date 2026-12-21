@@ -8,7 +8,7 @@ import { clearSleepFlag, patchState, setSleepFlag } from '../src/core/agentState
 import { isHeld, liveWakeRun, patchWakeRecord, readWakeRecord, wakeLaneNotice } from '../src/core/wakeRecord.js'
 import { isPrimarySession } from '../src/cli/hookInput.js'
 import {
-  createWakeState, fullWakeCommand, fullWakePrompt, missingFlags, wakeEnv, wakeFailure, wakeProfile, wakeTick,
+  createWakeState, FULL_WAKE_AGENTS, fullWakeCommand, fullWakePrompt, missingFlags, wakeEnv, wakeFailure, wakeProfile, wakeTick,
   type WakeChild, type WakeOptions,
 } from '../src/daemon/wake.js'
 import { pushForces, pushLogLine, sendOrThrow } from '../src/notify/push.js'
@@ -64,6 +64,7 @@ describe('wake profiles (Part A)', () => {
     const place = (a: string) => { const w = args(a); return [w.cwd, ...w.args.slice(w.args.indexOf('--add-dir') + 1, w.args.indexOf('--allowedTools'))] }
     expect(place('kov')).toEqual(['emanate', 'bion'].map((d) => join('C:/dev', d)))
     expect(place('kov2')).toEqual(['kov2', 'emanate', 'bion'].map((d) => join('C:/dev', d)))
+    expect(['kov', 'kov2', 'kov3'].map((a) => FULL_WAKE_AGENTS[a]!.consoleTask)).toEqual(['BionConsole-kov', 'BionConsole-kov2', undefined]) // kov3's stands
     expect(fullWakePrompt('kov')).toMatch(/You are kov,.*Ghostcode.*has no CLAUDE\.md.*Kov2's lane.*--as kov`.*--to desktop --intent/s)
     expect(fullWakePrompt('kov2')).toMatch(/You are kov2,.*Read CLAUDE\.md.*--as kov2`.*--to desktop2 --intent/s)
   })
