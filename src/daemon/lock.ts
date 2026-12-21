@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
+import { readHeartbeat } from './heartbeat.js'
 import { repoPath } from '../paths.js'
 
 // Single-instance lock — first-wins, machine-local pidfile. A second launch NEVER
@@ -23,6 +24,14 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
+/** A live pid is not proof: Windows reuses pids, so after a reboot the old pidfile can name a stranger. The daemon beats every 15 s;
+ *  a heartbeat file (next to the pidfile) older than this means the holder is not a running daemon. */
+export const LOCK_HEARTBEAT_MAX_MS = 5 * 60_000
+function heartbeatStale(pidfile: string, now = Date.now()): boolean {
+  const hb = readHeartbeat(join(dirname(pidfile), 'heartbeat.json'))
+  return !!hb && now - new Date(hb.ts).getTime() > LOCK_HEARTBEAT_MAX_MS
+}
+
 export interface LockResult {
   acquired: boolean
   /** Set when declined: the live pid that holds the lock. */
@@ -42,7 +51,7 @@ export function acquireLock(
 ): LockResult {
   if (existsSync(path)) {
     const held = Number(readFileSync(path, 'utf8').trim().split(/\s+/)[0])
-    if (Number.isInteger(held) && held !== selfPid && aliveCheck(held)) {
+    if (Number.isInteger(held) && held !== selfPid && aliveCheck(held) && !heartbeatStale(path)) {
       return { acquired: false, incumbent: held } // incumbent is sacrosanct — do not touch
     }
     // stale (dead) or already ours → reclaim

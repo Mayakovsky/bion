@@ -35,8 +35,10 @@ export function str(v: unknown): string | undefined {
 /** Hooks act only for an interactive (primary) Claude Code session: a `claude -p` sub-session runs
  *  one bounded task and must neither be recorded as the agent nor be held by its Stop gate (Bion
  *  CLAUDE.md, sub-session policy). Claude Code sets CLAUDE_CODE_ENTRYPOINT=cli for interactive runs;
- *  unset means a manual run from a shell, which also counts. */
+ *  unset means a manual run from a shell, which also counts. A full daemon wake (BION_WAKE=full) IS the agent for its round:
+ *  its hooks report state, inject mail and gate the stop like an interactive session's. */
 export function isPrimarySession(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.BION_WAKE === 'full') return true
   const e = env.CLAUDE_CODE_ENTRYPOINT
   return !e || e === 'cli'
 }
