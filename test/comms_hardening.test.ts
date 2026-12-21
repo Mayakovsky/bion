@@ -188,6 +188,7 @@ describe('daemon wake (H5)', () => {
       spawnWake: (a: string) => { spawned.push(a); return { pid: 1, exitCode: 0 } },
       sendPacket: async (a: string, intent: string, note: string) => { sent.push(`${a} ${intent} ${note}`) },
       notify: async (line: string) => { faults.push(line) },
+      push: async () => {},
     }
     return { stateRoot, mailRoot, spawned, sent, faults, opts }
   }
@@ -220,7 +221,7 @@ describe('daemon wake (H5)', () => {
     expect(h.spawned).toEqual([])
   })
 
-  it('an open task alone wakes an idle or down agent; a running wake is not doubled; 3 wakes an hour then one blocked packet', async () => {
+  it('an open task alone wakes an idle or down agent; a running wake is not doubled; with new mail each time, 3 wakes an hour then one cap packet', async () => {
     const h = harness()
     const agent = `w-${randomUUID().slice(0, 6)}`
     base(h.stateRoot, agent, 'down', 20)
@@ -232,11 +233,14 @@ describe('daemon wake (H5)', () => {
     expect(d1[0]!.action).toBe('woke')
     expect((await wakeTick(ws, { ...h.opts, agents: [agent] }, (t += 60_000)))[0]!.why).toBe('a wake is still running')
     running.exitCode = 0
+    drop(h.mailRoot, agent)
     expect((await wakeTick(ws, { ...h.opts, agents: [agent] }, (t += 60_000)))[0]!.action).toBe('woke')
+    drop(h.mailRoot, agent)
     expect((await wakeTick(ws, { ...h.opts, agents: [agent] }, (t += 60_000)))[0]!.action).toBe('woke')
+    drop(h.mailRoot, agent)
     expect((await wakeTick(ws, { ...h.opts, agents: [agent] }, (t += 60_000)))[0]!.action).toBe('cap')
     expect((await wakeTick(ws, { ...h.opts, agents: [agent] }, (t += 60_000)))[0]!.action).toBe('cap')
-    expect(h.sent.filter((s) => s.includes(' blocked wake cap hit'))).toHaveLength(1)
+    expect(h.sent.filter((s) => s.includes(' status wake cap hit'))).toHaveLength(1)
     expect(h.spawned).toHaveLength(3)
   })
 
@@ -278,6 +282,7 @@ describe('notify spec (Desk 11 Dec): FAULT line from the daemon', () => {
       spawnWake: () => ({ pid: 1, exitCode: 0 }),
       sendPacket: async () => {},
       notify: async (line: string) => { faults.push(line) },
+      push: async () => {},
     }
     return { stateRoot, mailRoot, faults, opts }
   }

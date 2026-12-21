@@ -41,12 +41,12 @@ export async function notifyForces(input: NotifyInput, opts: NotifyOptions = {})
 
   const doFetch = opts.fetchImpl ?? (globalThis.fetch as unknown as FetchLike)
   const headers: Record<string, string> = {
-    Title: input.title,
+    Title: input.title.replace(/[^\x20-\x7e]/g, '-'), // fetch refuses a non-Latin-1 header
     Priority: String(input.priority ?? 3),
     Tags: (input.tags ?? []).join(','),
   }
   if (token) headers.Authorization = `Bearer ${token}` // auth header only; never logged
 
-  const res = await doFetch(url, { method: 'POST', headers, body: input.message })
+  const res = await doFetch(url, { method: 'POST', headers, body: input.message, signal: AbortSignal.timeout(10_000) }) // a hung push must not hang the daemon tick
   return { sent: res.ok, dryRun: false, status: res.status }
 }

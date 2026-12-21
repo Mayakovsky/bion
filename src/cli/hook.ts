@@ -5,6 +5,7 @@ import { gate } from '../core/gate.js'
 import { deskFor, fieldValue, firstNotice, lastAssistantText, shortNote, statusFields, unreadInjection } from '../core/hookPackets.js'
 import { isPrimarySession, readHookInput, resolveAgent, str } from './hookInput.js'
 import { sendMail } from './mail.js'
+import { wakeLaneNotice } from '../core/wakeRecord.js'
 
 // `bion hook <event> <agent>`: the Claude Code hooks of the comms hardening (BION-COMMS-HARDENING-KOV-directive.md, 8 Dec 2026).
 // Nothing here relies on the model remembering a rule:
@@ -30,6 +31,11 @@ function inject(event: string, text: string | null): void {
   if (text) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: event, additionalContext: text } }) + '\n')
 }
 
+/** What a session is told at its start and at each prompt: that a daemon wake holds its lane, else its unread mail. */
+function laneContext(agent: string): string | null {
+  return (process.env.BION_WAKE === 'full' ? null : wakeLaneNotice(agent)) ?? unreadInjection(agent)
+}
+
 export async function runHook(event: HookEvent, argAgent: string, hook: Record<string, unknown>): Promise<void> {
   const agent = resolveAgent(argAgent, hook)
   const session = str(hook.session_id)
@@ -39,12 +45,12 @@ export async function runHook(event: HookEvent, argAgent: string, hook: Record<s
     case 'session-start': {
       await setState(agent, 'up', { session, cwd, why: `session start (${str(hook.source) ?? 'startup'})`, turn: true, exec })
       if (cwd) patchState(agent, { session_cwd: cwd })
-      inject('SessionStart', unreadInjection(agent))
+      inject('SessionStart', laneContext(agent))
       return
     }
     case 'prompt': {
       await setState(agent, 'working', { session, cwd, why: 'prompt', turn: true, exec })
-      inject('UserPromptSubmit', unreadInjection(agent))
+      inject('UserPromptSubmit', laneContext(agent))
       return
     }
     case 'notify': {

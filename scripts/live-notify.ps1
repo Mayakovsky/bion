@@ -19,6 +19,9 @@ trap { Say "live-notify crashed: $($_.Exception.Message)"; exit 1 }
 # -TextFile: the background path (via cmd start) passes the line in a file so cmd never parses it
 if ($TextFile) { $Text = [System.IO.File]::ReadAllText($TextFile, [System.Text.Encoding]::UTF8).Trim(); Remove-Item -LiteralPath $TextFile -ErrorAction SilentlyContinue }
 if (-not $Text) { Say 'live-notify: no text'; exit 1 }
+# Windows session 0 (a task that runs "whether or not the user is logged on", and everything it starts) has no desktop: the
+# Claude window can never be found from there. Say so at once instead of 12 blind attempts; the phone push is the leg that works.
+if ([System.Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) { Say "LIVE-NOTIFY FAILED: session 0 has no desktop, Desktop was NOT told: $Text"; exit 1 }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
 $AE = [System.Windows.Automation.AutomationElement]
 $TS = [System.Windows.Automation.TreeScope]

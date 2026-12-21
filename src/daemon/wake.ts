@@ -1,9 +1,19 @@
-import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { isAsleep, readState, unreadCount, type AgentStateFile } from '../core/agentState.js'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
+import { promisify } from 'node:util'
+import { isAsleep, readState, setState, type AgentStateFile } from '../core/agentState.js'
 import { recordEvent } from '../core/events.js'
 import { deskFor } from '../core/hookPackets.js'
+import { isHeld, liveWakeRun, patchWakeRecord, readWakeRecord, type WakeProfile, type WakeRun } from '../core/wakeRecord.js'
+import { env as bionEnv } from '../env.js'
+import { listBox } from '../mailbox/mailbox.js'
+import { pushForces } from '../notify/push.js'
+import { repoPath } from '../paths.js'
 import type { Executor } from '../db/pool.js'
+
+const execFileAsync = promisify(execFile)
 
 // Comms hardening H5 (C2, BION-COMMS-HARDENING-KOV-directive.md): the daemon's backstop for a silent implementer. Each tick, an agent
 // that has been idle, down, waiting or waiting-mail for over 10 minutes while it has unread mail (or, unless it is inside a mail wait,
@@ -11,18 +21,48 @@ import type { Executor } from '../db/pool.js'
 // `agent.wake` event and a status packet to its Desktop per wake. At most 3 wakes per agent per hour (then one `blocked` packet
 // "wake cap hit"), never while it is working, never while a wake it started is still running, never with the sleep flag set.
 // The woken session runs in the normal permission mode with WAKE_ALLOWED_TOOLS only (Desk, 8 Dec 2026).
+//
+// Comms autonomy (Forces, 21 Dec 2026):
+//   - kov3 has the `full` profile: a wake is a whole working round (fresh session, dev toolset, hours). Everyone else stays `narrow`.
+//   - A wake that ends with the same work pending is not repeated: the work is held until something else arrives (wakeRecord.ts).
+//   - A wake that breaks is retried after 15 min, 1 h, then every 3 h. FAULT, cap and failure also push to Forces's phone.
 
 export const WAKE_PROMPT = 'bion: poll mail and act'
 /** The wake prompt names the agent and its poll command, so a session that starts without context still knows who it is. */
 export function wakePrompt(agent: string): string {
   return (
     `${WAKE_PROMPT}. You are ${agent}, woken by the daemon with only the bion CLI and file reads/edits. First run \`bion mail peek --as ${agent}\` (reads without consuming). ` +
-    `If any packet needs the screen, ssh, a browser, or anything beyond the bion CLI and file edits, do NOT poll: stop at once and leave the mail unread for the interactive session (the daemon raises a FAULT line). ` +
+    `If any packet needs the screen, ssh, a browser, or anything beyond the bion CLI and file edits, do NOT poll: run \`bion mail defer --as ${agent}\` and stop, leaving the mail unread for the interactive session (the daemon raises a FAULT line and stops waking you for it). ` +
     `Otherwise run \`bion mail poll --as ${agent}\`, act on each packet, and report to Desktop with \`bion mail send --from ${agent}\`.`
   )
 }
 /** What a woken session may do without a person: the bion CLI (from either shell), and read and edit (incl. write) files in the folder it runs in. */
 export const WAKE_ALLOWED_TOOLS = ['Bash(bion:*)', 'PowerShell(bion:*)', 'Read', 'Edit(./**)'] // Edit rules cover every file-writing tool (a Write(...) rule is ignored)
+
+/** Agents whose wakes run a whole round. Only kov3 (Forces, 21 Dec 2026); any other agent is its own desk's call. */
+export const FULL_WAKE_AGENTS: Record<string, { home: string; dirs: string[] }> = {
+  kov3: { home: 'kov3', dirs: ['Northing', 'bion'] }, // folders under the dev root
+}
+/** BION_WAKE_FULL=off (in .env.local, then a daemon restart) turns every full profile back to narrow. */
+export function wakeProfile(agent: string, env: NodeJS.ProcessEnv = process.env): WakeProfile {
+  return agent in FULL_WAKE_AGENTS && env.BION_WAKE_FULL?.trim().toLowerCase() !== 'off' ? 'full' : 'narrow'
+}
+/** acceptEdits plus this list; anything else (browser, connectors, desktop control) is refused, never asked. Not bypassPermissions. */
+export const FULL_ALLOWED_TOOLS = ['Bash', 'PowerShell', 'Read', 'Edit', 'Write', 'Glob', 'Grep']
+/** Guard rails under the lane rules: no push, no remote, no nested claude, no restart of the daemon that owns this process. */
+export const FULL_DENIED_TOOLS = ['git push', 'git remote add', 'gh', 'claude', 'schtasks /end /tn BionDaemon'].flatMap((c) => [`Bash(${c}:*)`, `PowerShell(${c}:*)`])
+
+export function fullWakePrompt(agent: string): string {
+  return (
+    `${WAKE_PROMPT}. You are ${agent}, launched by the Bion daemon for a full unattended round: nobody is at the keyboard, and a question on screen reaches no one. ` +
+    `Read CLAUDE.md for who you are and your standing rules; they all apply. Check the time first and obey any stop time or hold in your directives: past a stop time you do no work, you say so by mail. ` +
+    `Look at \`git status\` in your repos before editing: uncommitted work may be a round that was cut off, or someone else's. ` +
+    `Then run \`bion mail poll --as ${agent}\`, carry out each directive, and also any open task of yours that an earlier session left unfinished and nothing puts on hold. ` +
+    `If you need an answer or a person, send \`bion mail send --from ${agent} --to ${deskFor(agent)} --intent question\` (or blocked) and stop. ` +
+    `Report as your rules say, then close each finished task with \`--intent done --field task=<task id>\`. The typed notify cannot work from here; the phone push covers it, so do not retry it. ` +
+    `Never restart the BionDaemon task (this session runs inside it) and never start another claude process. Poll once more before you finish.`
+  )
+}
 
 export interface WakeOptions {
   agents?: string[]
@@ -34,21 +74,34 @@ export interface WakeOptions {
   mailRoot?: string
   exec?: Executor
   /** Starts the wake; tests replace it. Default: the claude CLI (see wakeCommand). */
-  spawnWake?: (agent: string, st: AgentStateFile) => ChildProcess | { pid?: number; exitCode: number | null }
+  spawnWake?: (agent: string, st: AgentStateFile, profile: WakeProfile) => WakeChild
   /** Sends a packet as `agent` to its Desktop; tests replace it. Default: the mail CLI's sendMail. */
   sendPacket?: (agent: string, intent: string, note: string, fields: Record<string, string>) => Promise<void>
   /** Kill a wake that runs longer than this. Default 45 minutes. */
   maxRunMs?: number
+  /** The same for a full wake. Default 6 hours (BION_WAKE_FULL_MAX_MIN overrides). */
+  fullMaxRunMs?: number
+  /** A working/up state no hook has touched for this long is a dead session. Default 90 minutes. */
+  staleMs?: number
+  /** Overrides the profile lookup (tests). */
+  profileFor?: (agent: string) => WakeProfile
+  /** Is the claude CLI present with the flags a wake uses? A reason when not. Default: runs it; skipped when spawnWake is given. */
+  preflight?: (profile: WakeProfile) => Promise<string | null>
+  /** Phone push; tests replace it. Default: pushForces. */
+  push?: (title: string, message: string, dedupKey: string) => Promise<void>
   /** FAULT threshold (rule C): idle this long with work pending. Default 5 minutes. */
   faultMs?: number
   /** Sends the FAULT live-notify line; tests replace it. Default: scripts/live-notify.ps1 in the background. */
   notify?: (line: string) => Promise<void>
 }
 
+/** A started wake: the child process, plus (full wakes) the session id it was given and its log. */
+export type WakeChild = (ChildProcess | { pid?: number; exitCode: number | null; signalCode?: string | null }) & { wakeSession?: string; wakeLog?: string; timedOut?: boolean }
+
 export interface WakeState {
   history: Record<string, number[]>
   capNotifiedAt: Record<string, number>
-  running: Record<string, { pid?: number; exitCode: number | null } | ChildProcess>
+  running: Record<string, WakeChild>
   /** rule C: the fault each agent was last notified for ('' = none open); a fault notifies once, again only after it clears */
   fault: Record<string, string>
 }
@@ -59,7 +112,7 @@ export function createWakeState(): WakeState {
 
 export interface WakeDecision {
   agent: string
-  action: 'skip' | 'woke' | 'cap' | 'fault'
+  action: 'skip' | 'woke' | 'cap' | 'fault' | 'failed'
   why: string
 }
 
@@ -73,18 +126,108 @@ export function wakeCommand(st: AgentStateFile, env: NodeJS.ProcessEnv = process
   return { cmd: env.BION_CLAUDE_BIN?.trim() || 'claude', args: [...resume, '-p', wakePrompt(agent), '--permission-mode', mode, '--allowedTools', ...allowed], cwd }
 }
 
+/** A full wake: always a fresh session (a resumed one drags hours of stale context, and may be open in someone's terminal), given its id up front. */
+export function fullWakeCommand(agent: string, sessionId: string, env: NodeJS.ProcessEnv = process.env, devRoot = bionEnv.devRoot): { cmd: string; args: string[]; cwd: string } {
+  const spec = FULL_WAKE_AGENTS[agent]!
+  return {
+    cmd: env.BION_CLAUDE_BIN?.trim() || 'claude',
+    args: [
+      '-p', fullWakePrompt(agent), '--session-id', sessionId, '--output-format', 'json', '--permission-mode', 'acceptEdits',
+      '--add-dir', ...spec.dirs.map((d) => join(devRoot, d)),
+      '--allowedTools', ...FULL_ALLOWED_TOOLS, '--disallowedTools', ...FULL_DENIED_TOOLS,
+    ],
+    cwd: join(devRoot, spec.home),
+  }
+}
+
 /** The environment of a wake: the daemon's own, minus any Claude Code session it was started from (a wake is a standalone session), plus BION_AGENT. */
-export function wakeEnv(agent: string, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function wakeEnv(agent: string, env: NodeJS.ProcessEnv = process.env, profile: WakeProfile = 'narrow'): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {}
-  for (const [k, v] of Object.entries(env)) if (!/^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_(SESSION|CHILD|MESSAGING|SSE_PORT|ENTRYPOINT|EXECPATH))/.test(k)) out[k] = v
+  for (const [k, v] of Object.entries(env)) if (!/^(BION_WAKE$|CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_(SESSION|CHILD|MESSAGING|SSE_PORT|ENTRYPOINT|EXECPATH))/.test(k)) out[k] = v
   out.BION_AGENT = agent
+  if (profile === 'full') out.BION_WAKE = 'full' // its hooks act for the agent (hookInput.isPrimarySession)
   return out
 }
 
-function defaultSpawn(agent: string, st: AgentStateFile): ChildProcess {
-  const w = wakeCommand(st, process.env, agent)
-  return spawn(w.cmd, w.args, { cwd: w.cwd, env: wakeEnv(agent), stdio: 'ignore', windowsHide: true }) // no shell: the tool patterns hold ( ) and *, which cmd.exe would mangle
+function defaultSpawn(agent: string, st: AgentStateFile, profile: WakeProfile): WakeChild {
+  if (profile === 'narrow') {
+    const w = wakeCommand(st, process.env, agent)
+    return spawn(w.cmd, w.args, { cwd: w.cwd, env: wakeEnv(agent), stdio: 'ignore', windowsHide: true }) // no shell: the tool patterns hold ( ) and *, which cmd.exe would mangle
+  }
+  const id = randomUUID()
+  const w = fullWakeCommand(agent, id)
+  const dir = repoPath('.bion', 'daemon', 'wakes')
+  mkdirSync(dir, { recursive: true })
+  const log = join(dir, `${agent}-${new Date().toISOString().replace(/[:.]/g, '-')}.log`)
+  const fd = openSync(log, 'a')
+  try {
+    return Object.assign(spawn(w.cmd, w.args, { cwd: w.cwd, env: wakeEnv(agent, process.env, 'full'), stdio: ['ignore', fd, fd], windowsHide: true }), { wakeSession: id, wakeLog: log })
+  } finally {
+    closeSync(fd) // the child has its own handle
+  }
 }
+
+const NEEDED_FLAGS: Record<WakeProfile, string[]> = {
+  narrow: ['--print', '--resume', '--permission-mode', '--allowedTools'],
+  full: ['--print', '--session-id', '--output-format', '--permission-mode', '--allowedTools', '--disallowedTools', '--add-dir'],
+}
+/** The flags of `profile` that a `claude --help` text no longer lists. */
+export function missingFlags(help: string, profile: WakeProfile): string[] {
+  return NEEDED_FLAGS[profile].filter((f) => !new RegExp(`${f}(?![\\w-])`).test(help))
+}
+const checkedVersions = new Set<string>()
+/** The CLI updates itself: before a wake, make sure it runs, and once per version that it still has the flags a wake uses. */
+async function defaultPreflight(profile: WakeProfile): Promise<string | null> {
+  const bin = process.env.BION_CLAUDE_BIN?.trim() || 'claude'
+  try {
+    const version = (await execFileAsync(bin, ['--version'], { timeout: 30_000, windowsHide: true })).stdout.trim()
+    const key = `${profile} ${version}`
+    if (checkedVersions.has(key)) return null
+    const missing = missingFlags((await execFileAsync(bin, ['--help'], { timeout: 30_000, windowsHide: true })).stdout, profile)
+    if (missing.length) return `claude ${version} no longer has ${missing.join(' ')}`
+    checkedVersions.add(key)
+    return null
+  } catch (err) {
+    return `claude CLI does not run (${(err as { code?: string }).code ?? (err as Error).name})`
+  }
+}
+
+/** Why a finished wake failed, or null when it ran to its end. A full wake's log ends in the CLI's one JSON result. */
+export function wakeFailure(child: WakeChild): string | null {
+  if (child.timedOut) return 'ran past its time limit and was stopped'
+  let result: { is_error?: boolean; result?: unknown } | null = null
+  let text = ''
+  if (child.wakeLog) {
+    try {
+      text = readFileSync(child.wakeLog, 'utf8')
+      const line = text.split(/\r?\n/).filter((l) => l.startsWith('{')).at(-1)
+      if (line) result = JSON.parse(line)
+    } catch {
+      /* no readable result: judged by the exit code */
+    }
+  }
+  const signal = (child as { signalCode?: string | null }).signalCode
+  if (!signal && child.exitCode === 0 && !result?.is_error) return null
+  const said = typeof result?.result === 'string' ? result.result : text
+  if (/usage limit|rate limit|limit reached|hit your .*limit/i.test(said)) return 'usage limit reached'
+  if (/\/login|log ?in again|oauth|authenticat|invalid api key|\b401\b/i.test(said)) return 'Claude sign-in expired: run claude and /login'
+  return signal ? `killed (${signal})` : `claude exited with code ${child.exitCode}`
+}
+
+function hasResult(log: string): boolean {
+  try { return readFileSync(log, 'utf8').split(/\r?\n/).some((l) => l.startsWith('{') && l.includes('"result"')) } catch { return false }
+}
+
+const finished = (c: WakeChild): boolean => c.exitCode !== null || !!(c as { signalCode?: string | null }).signalCode // a killed child has a signal and no exit code
+
+/** child.kill() ends only claude.exe on Windows; the shells and builds it started would live on. */
+function killTree(child: WakeChild): void {
+  child.timedOut = true
+  if (process.platform === 'win32' && child.pid) execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {})
+  else if ('kill' in child) { try { child.kill() } catch { /* gone */ } }
+}
+
+const RETRY_MS = [15 * 60_000, 60 * 60_000, 3 * 60 * 60_000]
 
 async function defaultSend(agent: string, intent: string, note: string, fields: Record<string, string>): Promise<void> {
   const { sendMail } = await import('../cli/mail.js')
@@ -115,28 +258,85 @@ async function taskWithoutReport(agent: string, exec: Executor | undefined): Pro
   return r.rows[0]?.id ?? null
 }
 
+const unreadIds = (agent: string, mailRoot?: string): string[] => {
+  try { return listBox(agent, 'unread', mailRoot).map((p) => basename(p, '.md')).sort() } catch { return [] }
+}
+
+/** When the agent went quiet, or null while it is at work. working/up with no hook for `staleMs` is a session that died without a word. */
+function quietSince(st: AgentStateFile, profile: WakeProfile, staleMs: number, now: number): { at: number; stale: boolean } | null {
+  if (st.state === 'working' || st.state === 'up') {
+    const ts = new Date(st.ts).getTime()
+    if (now - ts > staleMs) return { at: ts, stale: true }
+    // an opened terminal nobody has typed in is not at work: it must not keep a full-profile agent from its mail
+    return st.state === 'up' && profile === 'full' ? { at: new Date(st.since).getTime(), stale: false } : null
+  }
+  return { at: new Date(st.since).getTime(), stale: false }
+}
+
+/** An interactive session stopped at a permission question has work half done: a second session must not start beside it. */
+const atPermissionPrompt = (st: AgentStateFile): boolean => st.state === 'waiting' && !!st.why?.startsWith('permission_prompt')
+
 /**
- * Desk 11 Dec notify spec, rule C: the daemon's only live-notify. An agent idle over `faultMs` (5 min) with work pending
- * (unread mail, or a task without a report) raises ONE line, "FAULT: idle, <work> pending" (+ "needs interactive session"
- * when a daemon wake already ran in this idle stretch and left the work). No repeat until the fault clears and recurs.
+ * Desk 11 Dec notify spec, rule C: an agent idle over `faultMs` (5 min) with work pending (unread mail, or a task without a
+ * report) raises ONE line, "FAULT: idle, <work> pending", typed and pushed to the phone. No repeat until it clears and recurs.
+ * A full-profile agent is about to be woken for that same work, so it faults only when waking cannot help (`needs`).
  */
-async function faultCheck(ws: WakeState, agent: string, st: AgentStateFile | null, opts: WakeOptions, now: number): Promise<WakeDecision | null> {
+async function faultCheck(ws: WakeState, agent: string, st: AgentStateFile | null, opts: WakeOptions, now: number, profile: WakeProfile, needs: string | null): Promise<WakeDecision | null> {
   const faultMs = opts.faultMs ?? 5 * 60_000
-  const idle = !!st && st.state !== 'working' && st.state !== 'up' && !isAsleep(agent, opts.stateRoot) && now - new Date(st.since).getTime() > faultMs
-  const unread = idle ? unreadCount(agent, opts.mailRoot) : 0
+  const q = st && !isAsleep(agent, opts.stateRoot) ? quietSince(st, profile, opts.staleMs ?? 90 * 60_000, now) : null
+  const idle = !!q && now - q.at > faultMs
+  const unread = idle ? unreadIds(agent, opts.mailRoot).length : 0
   const task = idle ? await taskWithoutReport(agent, opts.exec).catch(() => null) : null
   if (!idle || (!unread && !task)) {
     ws.fault[agent] = ''
     return null
   }
+  if (profile === 'full' && !needs) return null
   const work = task ? `${task}` : `${unread} unread mail`
-  const wokeSince = (ws.history[agent] ?? []).some((t) => t >= new Date(st!.since).getTime())
+  const wokeSince = (ws.history[agent] ?? []).some((t) => t >= q!.at)
   if (ws.fault[agent]) return null // raised once for this fault: no repeat until it clears
-  const line = `[${agent}] FAULT: idle, ${work} pending${wokeSince ? ', needs interactive session' : ''}`
+  const line = `[${agent}] FAULT: ${q!.stale ? 'session silent' : 'idle'}, ${work} pending${needs ? `, ${needs}` : wokeSince ? ', needs interactive session' : ''}`
   ws.fault[agent] = work
   await (opts.notify ?? defaultNotify)(line).catch(() => {})
-  await recordEvent({ kind: 'agent.fault', source: 'daemon:wake', payload: { agent, work, woken: wokeSince }, dedupKey: `agent.fault:${agent}:${now}` }, opts.exec).catch(() => {})
+  if (!needs?.startsWith('wake failed')) await push(opts, `Bion FAULT: ${agent}`, // a failure pushed when it happened
+    line, `notify:agent.fault:${agent}:${now}`)
+  await recordEvent({ kind: 'agent.fault', source: 'daemon:wake', payload: { agent, work, woken: wokeSince, needs }, dedupKey: `agent.fault:${agent}:${now}` }, opts.exec).catch(() => {})
   return { agent, action: 'fault', why: line }
+}
+
+async function push(opts: WakeOptions, title: string, message: string, dedupKey: string): Promise<void> {
+  const f = opts.push ?? ((t: string, m: string, k: string) => pushForces({ title: t, message: m, priority: 4, tags: ['bion', 'warning'] }, k))
+  await f(title, message, dedupKey).catch(() => {})
+}
+
+async function recordFailure(agent: string, why: string, opts: WakeOptions, now: number): Promise<void> {
+  const count = (readWakeRecord(agent, opts.stateRoot).fail?.count ?? 0) + 1
+  const until = new Date(now + RETRY_MS[Math.min(count, RETRY_MS.length) - 1]!).toISOString()
+  patchWakeRecord(agent, { run: undefined, fail: { count, until, why } }, opts.stateRoot)
+  await recordEvent({ kind: 'agent.wake.failed', source: 'daemon:wake', payload: { agent, why, count, until }, dedupKey: `agent.wake.failed:${agent}:${now}` }, opts.exec).catch(() => {})
+  if (count === 1) await push(opts, `Bion: ${agent} wake failed`, `${why}. Next try ${until}.`, `notify:agent.wake.failed:${agent}:${now}`) // once per streak
+}
+
+/** Settle a wake that has ended: a failure backs off; one that left the same work pending holds it. */
+async function settle(agent: string, run: WakeRun, child: WakeChild | null, opts: WakeOptions, now: number): Promise<string | null> {
+  const ids = unreadIds(agent, opts.mailRoot), task = await openTask(agent, opts.exec).catch(() => run.task)
+  // no child: it ended while the daemon was down. A full wake that finished left its JSON result in the log; without one it was cut off
+  const failure = child ? wakeFailure(child) : run.log ? (hasResult(run.log) ? wakeFailure({ exitCode: 0, wakeLog: run.log }) : 'cut off by a daemon restart or reboot') : null
+  // its SessionEnd hook normally says "down"; a killed or broken wake never got to
+  const st = readState(agent, opts.stateRoot)
+  if (run.sessionId && st?.session_id === run.sessionId && st.state !== 'down') {
+    await setState(agent, 'down', { why: failure ? `wake failed: ${failure}` : 'wake ended', stateRoot: opts.stateRoot, mailRoot: opts.mailRoot, exec: opts.exec })
+  }
+  if (failure) {
+    await recordFailure(agent, failure, opts, now)
+    return failure
+  }
+  const same = (ids.length > 0 || !!task) && ids.join() === run.ids.join() && task === run.task
+  patchWakeRecord(agent, {
+    run: undefined, fail: undefined,
+    ...(same ? { hold: { ids, task, at: new Date(now).toISOString(), by: 'daemon' as const, why: 'a wake left it as it was' } } : {}),
+  }, opts.stateRoot)
+  return null
 }
 
 export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date.now()): Promise<WakeDecision[]> {
@@ -146,44 +346,72 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
   const send = opts.sendPacket ?? defaultSend
   for (const agent of opts.agents ?? ['kov', 'kov2', 'kov3']) {
     const skip = (why: string) => out.push({ agent, action: 'skip', why })
-    const run = ws.running[agent]
-    if (run && run.exitCode === null) { skip('a wake is still running'); continue }
+    const profile = (opts.profileFor ?? wakeProfile)(agent)
+    const child = ws.running[agent]
+    if (child && !finished(child)) { skip('a wake is still running'); continue }
+    if (!child && liveWakeRun(agent, opts.stateRoot, now)) { skip('a wake from before the daemon restarted is still running'); continue }
+    const ended = readWakeRecord(agent, opts.stateRoot).run
+    if (ended) {
+      const failure = await settle(agent, ended, child ?? null, opts, now)
+      if (failure) out.push({ agent, action: 'failed', why: failure })
+    }
     delete ws.running[agent]
     const st = readState(agent, opts.stateRoot)
-    const f = await faultCheck(ws, agent, st, opts, now)
-    if (f) console.log(`[daemon] ${f.why}`)
-    if (!st) { skip('no state'); continue }
-    if (isAsleep(agent, opts.stateRoot)) { skip('sleep flag'); continue }
-    if (st.state === 'working' || st.state === 'up') { skip(`state ${st.state}`); continue }
-    const quiet = now - new Date(st.since).getTime()
-    if (!(quiet > quietMs)) { skip(`quiet ${Math.round(quiet / 1000)} s`); continue }
-    const unread = unreadCount(agent, opts.mailRoot)
+    const ids = unreadIds(agent, opts.mailRoot)
     // a live mail wait returns within a second of a packet, so waiting-mail with unread mail means the wait is gone; with only an open
     // task it is the intended idle (the agent waits for Desktop's answer)
-    const task = st.state === 'waiting-mail' ? null : await openTask(agent, opts.exec)
-    if (!unread && !task) { skip('nothing pending'); continue }
+    // (a wait lasts minutes; for a full-profile agent one that is half an hour old is a dead session, not an intended idle)
+    const inWait = st?.state === 'waiting-mail' && !(profile === 'full' && now - new Date(st.since).getTime() > 30 * 60_000)
+    const task = !st || inWait ? null : await openTask(agent, opts.exec)
+    const rec = readWakeRecord(agent, opts.stateRoot)
+    const held = isHeld(rec.hold, ids, task) && (ids.length > 0 || !!task)
+    const backoff = !!rec.fail && now < new Date(rec.fail.until).getTime()
+    const needs = held ? 'needs interactive session' : backoff ? `wake failed: ${rec.fail!.why}` : st && atPermissionPrompt(st) ? 'stopped at a permission question' : null
+    const f = await faultCheck(ws, agent, st, opts, now, profile, needs)
+    if (f) { console.log(`[daemon] ${f.why}`); if (profile === 'full') out.push(f) }
+    if (!st) { skip('no state'); continue }
+    if (isAsleep(agent, opts.stateRoot)) { skip('sleep flag'); continue }
+    const q = quietSince(st, profile, opts.staleMs ?? 90 * 60_000, now)
+    if (!q || (q.stale && profile === 'narrow')) { skip(`state ${st.state}`); continue }
+    const quiet = now - q.at
+    if (!(quiet > quietMs)) { skip(`quiet ${Math.round(quiet / 1000)} s`); continue }
+    if (!ids.length && !task) { skip('nothing pending'); continue }
+    if (held) { skip(`held: ${rec.hold!.why}`); continue }
+    if (backoff) { skip(`failed ${rec.fail!.count}x, next try ${rec.fail!.until}`); continue }
+    if (profile === 'full' && atPermissionPrompt(st)) { skip('interactive session at a permission question'); continue }
+    const unread = ids.length
     const hist = (ws.history[agent] ?? []).filter((t) => now - t < 3_600_000)
     ws.history[agent] = hist
     if (hist.length >= cap) {
       if (!(ws.capNotifiedAt[agent] && now - ws.capNotifiedAt[agent]! < 3_600_000)) {
         ws.capNotifiedAt[agent] = now
         await recordEvent({ kind: 'agent.wake.cap', source: 'daemon:wake', payload: { agent, wakes: hist.length, unread, task }, dedupKey: `agent.wake.cap:${agent}:${now}` }, opts.exec).catch(() => {})
-        await send(agent, 'blocked', `wake cap hit: ${hist.length} wakes in an hour, ${agent} still silent`, { state: st.state, unread: String(unread), task: task ?? 'none' }).catch(() => {})
+        // `status`, never `blocked`: a blocked packet from the agent parks the task it names, and the daemon must not park an agent's work
+        await send(agent, 'status', `wake cap hit: ${hist.length} wakes in an hour, ${agent} still silent`, { state: st.state, unread: String(unread), task: task ?? 'none' }).catch(() => {})
+        await push(opts, `Bion: ${agent} wake cap`, `${hist.length} wakes in an hour and ${agent} still has work pending.`, `notify:agent.wake.cap:${agent}:${now}`)
       }
       out.push({ agent, action: 'cap', why: `${hist.length} wakes this hour` })
       continue
     }
-    const child = (opts.spawnWake ?? defaultSpawn)(agent, st)
-    ws.running[agent] = child
-    hist.push(now)
-    if ('on' in child && typeof child.on === 'function') {
-      child.on('error', () => {})
-      const limit = setTimeout(() => { try { child.kill() } catch { /* gone */ } }, opts.maxRunMs ?? 45 * 60_000)
-      limit.unref?.()
-      child.on('exit', () => clearTimeout(limit))
+    const unfit = await (opts.preflight ?? (opts.spawnWake ? async () => null : defaultPreflight))(profile)
+    if (unfit) {
+      await recordFailure(agent, unfit, opts, now)
+      out.push({ agent, action: 'failed', why: unfit })
+      continue
     }
-    const why = `${st.state} ${Math.round(quiet / 60_000)} min, unread ${unread}${task ? `, task ${task}` : ''}`
-    await recordEvent({ kind: 'agent.wake', source: 'daemon:wake', payload: { agent, state: st.state, since: st.since, unread, task, session_id: st.session_id, pid: child.pid ?? null }, dedupKey: `agent.wake:${agent}:${now}` }, opts.exec).catch(() => {})
+    const started: WakeChild = (opts.spawnWake ?? defaultSpawn)(agent, st, profile)
+    const maxRunMs = profile === 'full' ? opts.fullMaxRunMs ?? (Number(process.env.BION_WAKE_FULL_MAX_MIN) || 360) * 60_000 : opts.maxRunMs ?? 45 * 60_000
+    ws.running[agent] = started
+    hist.push(now)
+    patchWakeRecord(agent, { hold: undefined, run: { pid: started.pid ?? 0, startedAt: new Date(now).toISOString(), maxRunMs, profile, sessionId: started.wakeSession ?? null, log: started.wakeLog ?? null, ids, task } }, opts.stateRoot)
+    if ('on' in started && typeof started.on === 'function') {
+      started.on('error', () => {})
+      const limit = setTimeout(() => killTree(started), maxRunMs)
+      limit.unref?.()
+      started.on('exit', () => clearTimeout(limit))
+    }
+    const why = `${st.state} ${Math.round(quiet / 60_000)} min, unread ${unread}${task ? `, task ${task}` : ''}${profile === 'full' ? ', full round' : ''}`
+    await recordEvent({ kind: 'agent.wake', source: 'daemon:wake', payload: { agent, profile, state: st.state, since: st.since, unread, task, session_id: started.wakeSession ?? st.session_id, pid: started.pid ?? null }, dedupKey: `agent.wake:${agent}:${now}` }, opts.exec).catch(() => {})
     await send(agent, 'status', `woke ${agent}: ${why}`, { state: 'woken', unread: String(unread), task: task ?? 'none' }).catch(() => {})
     out.push({ agent, action: 'woke', why })
   }

@@ -12,6 +12,9 @@ import { claimTaskForMessage, closeTasksForReport, createDirectiveTask, DIRECTIV
 import { clearSleepFlag, patchState, readState, setSleepFlag, unreadCount } from '../core/agentState.js'
 import { waitForMail } from '../core/gate.js'
 import { pool } from '../db/pool.js'
+import { basename } from 'node:path'
+import { patchWakeRecord } from '../core/wakeRecord.js'
+import { pushForces } from '../notify/push.js'
 
 // `bion mail send` / `bion mail poll` — CLI over the mailbox that already exists
 // (src/mailbox/mailbox.ts, src/adapters/*.ts). Same argv-parsing approach as `bion task`
@@ -289,6 +292,8 @@ async function main(): Promise<void> {
         if (!n.ok) {
           console.error(`LIVE-NOTIFY FAILED for mail ${result.message.id}: the mail is in Desktop's box but Desktop was NOT told. Retry: bion mail notify --text "${n.text}"`)
           process.exitCode = 3
+          // the second leg: ids only, never the note (the push leaves this machine)
+          await pushForces({ title: `Bion: ${args.to} was not told`, message: `Mail ${result.message.id.slice(0, 8)} (${args.intent}) from ${args.from} is in the ${args.to} box; the typed notify failed.`, priority: 4, tags: ['bion', 'warning'] }, `notify:mail-undelivered:${result.message.id}`)
         }
       }
     }
@@ -301,6 +306,13 @@ async function main(): Promise<void> {
       console.log(`[unread] ${f}`)
       for (const l of readFileSync(f, 'utf8').split(/\r?\n/)) if (l.trim()) console.log(`  ${l.replace(/^@/, '')}`)
     }
+  } else if (cmd === 'defer') {
+    // a woken session that cannot do the pending work says so: the daemon stops waking the agent for it until other mail arrives
+    const { as } = parsePollArgs(rest)
+    const ids = listBox(as, 'unread').map((f) => basename(f, '.md'))
+    const why = parseMailArgv(rest).flags.why ?? 'needs an interactive session'
+    patchWakeRecord(as, { hold: { ids, task: null, at: new Date().toISOString(), by: 'session', why } })
+    console.log(`deferred ${ids.length} packet(s) for ${as}: ${why}`)
   } else if (cmd === 'notify') {
     const { flags } = parseMailArgv(rest)
     if (!flags.text) throw new Error('usage: bion mail notify --text "<line>"')
@@ -315,7 +327,7 @@ async function main(): Promise<void> {
     const r = await waitForMail(w.agent, w.max, { exec: pool() })
     console.log(r.timedOut ? `(no mail after ${w.max}s): run the wait again` : `mail: ${r.ids.join(' ')} — poll (bion mail poll --as ${w.agent}) and act now`)
   } else {
-    throw new Error('usage: bion mail <send|poll|peek|wait|notify> ...')
+    throw new Error('usage: bion mail <send|poll|peek|defer|wait|notify> ...')
   }
 }
 

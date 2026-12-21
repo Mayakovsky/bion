@@ -1,0 +1,273 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { randomUUID } from 'node:crypto'
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { acquireLock, pool, query, readState } from '../src/index.js'
+import { patchState } from '../src/core/agentState.js'
+import { isHeld, liveWakeRun, patchWakeRecord, readWakeRecord, wakeLaneNotice } from '../src/core/wakeRecord.js'
+import { isPrimarySession } from '../src/cli/hookInput.js'
+import {
+  createWakeState, fullWakeCommand, fullWakePrompt, missingFlags, wakeEnv, wakeFailure, wakeProfile, wakeTick,
+  type WakeChild, type WakeOptions,
+} from '../src/daemon/wake.js'
+import { pushForces, pushLogLine, sendOrThrow } from '../src/notify/push.js'
+import { env } from '../src/env.js'
+
+// Comms autonomy (BION-COMMS-AUTONOMY-KOV3-DIRECTIVE.md, 21 Dec 2026)
+
+const tmp = (p: string) => mkdtempSync(join(tmpdir(), p))
+const MIN = 60_000
+
+function drop(mailRoot: string, agent: string): string {
+  const d = join(mailRoot, agent, 'unread')
+  mkdirSync(d, { recursive: true })
+  const id = randomUUID()
+  writeFileSync(join(d, `${id}.md`), '@intent directive\n@note do the thing\n')
+  return id
+}
+
+function harness(profile: 'full' | 'narrow') {
+  const stateRoot = tmp('bion-st-'), mailRoot = tmp('bion-mail-')
+  const agent = `a-${randomUUID().slice(0, 6)}`
+  const h = { stateRoot, mailRoot, agent, spawned: 0, sent: [] as string[], faults: [] as string[], pushes: [] as string[], child: { pid: process.pid, exitCode: 0 } as WakeChild }
+  const opts: WakeOptions = {
+    stateRoot, mailRoot, exec: pool(), agents: [agent], profileFor: () => profile,
+    spawnWake: () => { h.spawned++; return h.child },
+    sendPacket: async (_a, intent, note) => { h.sent.push(`${intent} ${note}`) },
+    notify: async (l) => { h.faults.push(l) },
+    push: async (t, m) => { h.pushes.push(`${t}: ${m}`) },
+  }
+  const state = (s: string, minsAgo: number, extra: object = {}) => {
+    const at = new Date(Date.now() - minsAgo * MIN).toISOString()
+    patchState(agent, { state: s as any, since: at, ts: at, session_id: 'interactive-1', cwd: stateRoot, session_cwd: stateRoot, ...extra }, stateRoot)
+  }
+  const tick = async (ws: ReturnType<typeof createWakeState>, plusMin: number, o: Partial<WakeOptions> = {}) =>
+    (await wakeTick(ws, { ...opts, ...o }, Date.now() + plusMin * MIN)).at(-1)!
+  return Object.assign(h, { opts, state, tick })
+}
+
+describe('wake profiles (Part A)', () => {
+  it('only kov3 is full; BION_WAKE_FULL=off turns it back', () => {
+    expect(['kov', 'kov2', 'kov3'].map((a) => wakeProfile(a, {}))).toEqual(['narrow', 'narrow', 'full'])
+    expect(wakeProfile('kov3', { BION_WAKE_FULL: 'off' })).toBe('narrow')
+  })
+
+  it('a full wake is a fresh session with the dev toolset, never bypass, push denied, in its home folder', () => {
+    const w = fullWakeCommand('kov3', 'sid-1', {}, 'C:/dev')
+    expect(w.cwd).toBe(join('C:/dev', 'kov3'))
+    expect(w.args).not.toContain('--resume')
+    expect(w.args.join(' ')).not.toMatch(/bypass|dangerously/)
+    expect(w.args[w.args.indexOf('--session-id') + 1]).toBe('sid-1')
+    const list = (flag: string) => { const i = w.args.indexOf(flag) + 1; const j = w.args.findIndex((a, k) => k >= i && a.startsWith('--')); return w.args.slice(i, j < 0 ? undefined : j) }
+    expect(list('--add-dir')).toEqual([join('C:/dev', 'Northing'), join('C:/dev', 'bion')])
+    expect(list('--allowedTools')).toEqual(['Bash', 'PowerShell', 'Read', 'Edit', 'Write', 'Glob', 'Grep'])
+    expect(list('--disallowedTools')).toContain('Bash(git push:*)')
+    expect(fullWakePrompt('kov3')).toMatch(/stop time or hold.*--to desktop3.*Never restart the BionDaemon/s)
+  })
+
+  it('a full wake\'s hooks act for the agent; an ordinary -p session\'s do not, and a narrow wake never inherits the mark', () => {
+    expect(isPrimarySession({ CLAUDE_CODE_ENTRYPOINT: 'sdk-cli' })).toBe(false)
+    expect(isPrimarySession({ CLAUDE_CODE_ENTRYPOINT: 'sdk-cli', BION_WAKE: 'full' })).toBe(true)
+    expect(wakeEnv('kov3', { PATH: 'p' }, 'full')).toEqual({ PATH: 'p', BION_AGENT: 'kov3', BION_WAKE: 'full' })
+    expect(wakeEnv('kov2', { PATH: 'p', BION_WAKE: 'full' })).toEqual({ PATH: 'p', BION_AGENT: 'kov2' })
+  })
+
+  it('a running full wake is never woken again or capped, however long, also after a daemon restart; its end marks the agent down', async () => {
+    const h = harness('full')
+    h.state('idle', 12)
+    const id = drop(h.mailRoot, h.agent)
+    h.child = { pid: process.pid, exitCode: null, wakeSession: 'wake-1' }
+    const ws = createWakeState()
+    expect((await h.tick(ws, 0)).action).toBe('woke')
+    for (const m of [30, 120, 300]) expect((await h.tick(ws, m)).why).toBe('a wake is still running')
+    expect((await h.tick(createWakeState(), 200)).why).toMatch(/before the daemon restarted/) // the pid on record is alive
+    expect(h.spawned).toBe(1)
+    patchState(h.agent, { state: 'working', session_id: 'wake-1' }, h.stateRoot)
+    ;(h.child as any).exitCode = 0
+    writeFileSync(join(h.mailRoot, h.agent, 'unread', `${id}.md`), '') // unchanged set: held below
+    await h.tick(ws, 301)
+    expect(readState(h.agent, h.stateRoot)!.state).toBe('down')
+    expect(readWakeRecord(h.agent, h.stateRoot).run).toBeUndefined()
+  })
+
+  it('an opened but unused terminal (up) does not keep a full agent from its mail; one at a permission question does, and faults', async () => {
+    const a = harness('full')
+    a.state('up', 12); drop(a.mailRoot, a.agent)
+    expect((await a.tick(createWakeState(), 0)).action).toBe('woke')
+    const b = harness('full')
+    b.state('waiting', 12, { why: 'permission_prompt: Bash' }); drop(b.mailRoot, b.agent)
+    expect((await b.tick(createWakeState(), 0)).why).toMatch(/permission question/)
+    expect(b.spawned).toBe(0)
+    expect(b.faults[0]).toMatch(/stopped at a permission question/)
+  })
+
+  it('a session that died while working is woken (full) or only faulted (narrow) once no hook has written for 90 min', async () => {
+    const f = harness('full'); f.state('working', 95); drop(f.mailRoot, f.agent)
+    expect((await f.tick(createWakeState(), 0)).action).toBe('woke')
+    const n = harness('narrow'); n.state('working', 95); drop(n.mailRoot, n.agent)
+    expect((await n.tick(createWakeState(), 0)).action).toBe('skip')
+    expect(n.faults[0]).toMatch(/session silent/)
+    const live = harness('full'); live.state('working', 80); drop(live.mailRoot, live.agent)
+    expect((await live.tick(createWakeState(), 0)).action).toBe('skip')
+  })
+
+  it('ordinary mail to a full agent raises no fault or push: the wake handles it', async () => {
+    const h = harness('full'); h.state('idle', 7); drop(h.mailRoot, h.agent)
+    await h.tick(createWakeState(), 0)
+    expect([h.faults, h.pushes, h.spawned]).toEqual([[], [], 0])
+  })
+})
+
+describe('no futile wakes (Part B)', () => {
+  it('a wake that leaves the same mail is not repeated: one wake, one FAULT, one push over a day; new mail wakes again', async () => {
+    for (const profile of ['narrow', 'full'] as const) {
+      const h = harness(profile)
+      h.state('idle', 12); drop(h.mailRoot, h.agent)
+      const ws = createWakeState()
+      for (let m = 0; m <= 24 * 60; m += 20) await h.tick(ws, m)
+      expect([profile, h.spawned, h.faults.length, h.pushes.length]).toEqual([profile, 1, 1, 1])
+      expect((await h.tick(createWakeState(), 1500)).why).toMatch(/^held/) // a daemon restart keeps the hold
+      drop(h.mailRoot, h.agent)
+      expect((await h.tick(ws, 1501)).action).toBe('woke')
+    }
+  })
+
+  it('an open task with an empty mailbox is also held after one wake', async () => {
+    const h = harness('narrow'); h.state('idle', 12)
+    await query(`INSERT INTO tasks (id, title, owner, status) VALUES ($1, 'open', $2, 'claimed')`, [`t-${randomUUID().slice(0, 8)}`, h.agent])
+    const ws = createWakeState()
+    for (let m = 0; m <= 180; m += 1) await h.tick(ws, m)
+    expect(h.spawned).toBe(1)
+    expect((await query(`SELECT status FROM tasks WHERE owner = $1`, [h.agent])).rows[0]!.status).toBe('claimed') // nothing parked it
+  })
+
+  it('isHeld: fewer packets stay held; a new packet or another task ends it', () => {
+    const hold = { ids: ['a', 'b'], task: 't1', at: '', by: 'session' as const, why: '' }
+    expect([isHeld(hold, ['a'], null), isHeld(hold, ['a', 'b'], 't1'), isHeld(hold, ['a', 'c'], null), isHeld(hold, ['a'], 't2'), isHeld(undefined, [], null)]).toEqual([true, true, false, false, false])
+  })
+})
+
+describe('a wake that breaks', () => {
+  it('backs off 15 min, 1 h, 3 h; one push per streak; success clears it', async () => {
+    const h = harness('full'); h.state('idle', 12); drop(h.mailRoot, h.agent)
+    h.child = { pid: 1, exitCode: 1 }
+    const ws = createWakeState()
+    const wokeAt: number[] = []
+    for (let m = 0; m <= 600; m += 5) if ((await h.tick(ws, m)).action === 'woke') wokeAt.push(m)
+    expect(wokeAt).toEqual([0, 20, 85, 270, 455]) // each end is seen on the next 5-min tick, then the delay runs
+    expect(h.pushes.filter((p) => p.includes('wake failed:') && p.includes('Next try'))).toHaveLength(1)
+    expect(h.faults).toHaveLength(1)
+    expect(h.pushes).toHaveLength(1) // the fault does not push the same news again
+    h.child = { pid: 1, exitCode: 0 }
+    await h.tick(ws, 700)
+    await h.tick(ws, 701)
+    expect(readWakeRecord(h.agent, h.stateRoot).fail).toBeUndefined()
+  })
+
+  it('a round cut off while the daemon was down is retried; one that finished is not called a failure', async () => {
+    for (const [body, failed] of [['partial', true], [JSON.stringify({ type: 'result', is_error: false, result: 'done' }), false]] as const) {
+      const h = harness('full'); h.state('idle', 12); drop(h.mailRoot, h.agent)
+      const log = join(tmp('bion-log-'), 'w.log'); writeFileSync(log, body)
+      patchWakeRecord(h.agent, { run: { pid: 0, startedAt: new Date().toISOString(), maxRunMs: MIN, profile: 'full', sessionId: 's', log, ids: ['gone'], task: null } }, h.stateRoot)
+      const d = await wakeTick(createWakeState(), h.opts)
+      expect([d[0]!.action, d[0]!.why]).toEqual(failed ? ['failed', 'cut off by a daemon restart or reboot'] : ['woke', 'idle 12 min, unread 1, full round'])
+    }
+  })
+
+  it('a wake killed by a signal counts as ended, not as running for ever', async () => {
+    const h = harness('full'); h.state('idle', 12); drop(h.mailRoot, h.agent)
+    h.child = { pid: 1, exitCode: null, signalCode: 'SIGTERM' }
+    const ws = createWakeState()
+    await h.tick(ws, 0)
+    expect((await h.tick(ws, 1)).why).toMatch(/next try/)
+  })
+
+  it('names the cause from the CLI result: usage limit, sign-in, time limit, plain exit; success is null', () => {
+    const d = tmp('bion-log-')
+    const run = (o: object | string, exitCode: number | null, extra = {}) => {
+      const p = join(d, `${randomUUID()}.log`)
+      writeFileSync(p, typeof o === 'string' ? o : `noise\n${JSON.stringify(o)}\n`)
+      return wakeFailure({ exitCode, wakeLog: p, ...extra })
+    }
+    expect(run({ is_error: false, result: 'Report sent; the usage limit reached case is tested.' }, 0)).toBeNull()
+    expect(run({ is_error: true, result: "You've hit your session limit · resets 3pm" }, 1)).toBe('usage limit reached')
+    expect(run('Invalid API key · Please run /login', 1)).toMatch(/sign-in expired/)
+    expect(run({ is_error: true, result: 'boom' }, 0)).toBe('claude exited with code 0')
+    expect(run('', 1, { timedOut: true })).toMatch(/time limit/)
+  })
+
+  it('a CLI that lost a flag is never launched: failure recorded and pushed', async () => {
+    const h = harness('full'); h.state('idle', 12); drop(h.mailRoot, h.agent)
+    const d = await h.tick(createWakeState(), 0, { preflight: async () => 'claude 9.0 no longer has --session-id' })
+    expect([d.action, h.spawned]).toEqual(['failed', 0])
+    expect(h.pushes[0]).toMatch(/no longer has --session-id/)
+    const help = '-p, --print\n --session-id <uuid>\n --output-format <f>\n --permission-mode <m>\n --allowedTools, --allowed-tools\n --disallowedTools\n --add-dir <d>'
+    expect(missingFlags(help, 'full')).toEqual([])
+    expect(missingFlags(help.replace('--add-dir', '--add-directory'), 'full')).toEqual(['--add-dir'])
+  })
+})
+
+describe('one lane, one session', () => {
+  it('an interactive session is told a full wake holds the lane; not for a dead pid, an over-age run or a narrow wake', () => {
+    const root = tmp('bion-st-')
+    const run = { pid: process.pid, startedAt: new Date().toISOString(), maxRunMs: 60 * MIN, profile: 'full' as const, sessionId: 's', log: null, ids: [], task: null }
+    patchWakeRecord('kov3', { run }, root)
+    expect(wakeLaneNotice('kov3', root)).toMatch(new RegExp(`pid ${process.pid}.*Do not edit.*taskkill`))
+    expect(liveWakeRun('kov3', root, Date.now(), () => false)).toBeNull()
+    expect(liveWakeRun('kov3', root, Date.now() + 71 * MIN)).toBeNull()
+    patchWakeRecord('kov3', { run: { ...run, profile: 'narrow' } }, root)
+    expect(wakeLaneNotice('kov3', root)).toBeNull()
+  })
+
+  it('the daemon lock: a live pid with an old heartbeat is a reused pid, and is reclaimed', () => {
+    const d = tmp('bion-lock-'), p = join(d, 'daemon.pid')
+    const beat = (minsAgo: number) => writeFileSync(join(d, 'heartbeat.json'), JSON.stringify({ pid: 111, ts: new Date(Date.now() - minsAgo * MIN).toISOString(), tick: 1 }))
+    writeFileSync(p, '111'); beat(1)
+    expect(acquireLock(p, () => true, 999).acquired).toBe(false)
+    beat(6)
+    expect(acquireLock(p, () => true, 999)).toEqual({ acquired: true, reclaimed: true })
+  })
+})
+
+describe('phone push (Part C)', () => {
+  const real = globalThis.fetch
+  let root = ''
+  beforeEach(() => { root = tmp('bion-st-'); process.env.BION_STATE_DIR = root })
+  afterEach(() => { globalThis.fetch = real; env.ntfyUrl = ''; env.ntfyToken = ''; delete process.env.BION_STATE_DIR })
+  const input = { title: 'Bion FAULT: kov3', message: 'm', priority: 4, tags: ['bion'] }
+
+  it('dry-run without a URL: no request, one log line', async () => {
+    globalThis.fetch = (() => { throw new Error('must not be called') }) as any
+    await pushForces(input, `t:${randomUUID()}`)
+    const log = readFileSync(join(root, 'live-notify.log'), 'utf8')
+    expect(log.trim().split('\n')).toHaveLength(1)
+    expect(log).toMatch(/\[ntfy\] "Bion FAULT: kov3" prio=4 tags=bion dry-run/)
+  })
+
+  it('network down: never throws, never logs the URL or token, stays in the outbox and goes out on the next drain', async () => {
+    env.ntfyUrl = 'https://ntfy.example/secret-topic'; env.ntfyToken = 'tk_secret'
+    const key = `t:${randomUUID()}`
+    globalThis.fetch = (async () => { throw new TypeError('fetch failed https://ntfy.example/secret-topic') }) as any
+    await pushForces(input, key)
+    const log = readFileSync(join(root, 'live-notify.log'), 'utf8')
+    expect(log).toMatch(/failed \(TypeError\), kept for retry/)
+    expect(log).not.toMatch(/secret|ntfy\.example/)
+    expect((await query(`SELECT status FROM outbox WHERE dedup_key = $1`, [key])).rows[0]!.status).toBe('pending')
+    let got = 0
+    globalThis.fetch = (async () => { got++; return { ok: true, status: 200 } }) as any
+    const { drainOutbox } = await import('../src/db/outbox.js')
+    await drainOutbox({ notify: sendOrThrow })
+    expect(got).toBeGreaterThan(0)
+    expect((await query(`SELECT status FROM outbox WHERE dedup_key = $1`, [key])).rows[0]!.status).toBe('done')
+  })
+
+  it('a 503 is retried, a 403 is final', async () => {
+    env.ntfyUrl = 'https://ntfy.example/x'
+    globalThis.fetch = (async () => ({ ok: false, status: 503 })) as any
+    await expect(sendOrThrow(input)).rejects.toThrow('503')
+    globalThis.fetch = (async () => ({ ok: false, status: 403 })) as any
+    expect((await sendOrThrow(input)).sent).toBe(false)
+    expect(pushLogLine(input, 'x')).not.toContain('ntfy.example')
+  })
+})

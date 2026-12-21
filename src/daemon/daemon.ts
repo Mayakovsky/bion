@@ -17,6 +17,7 @@ import { heartbeatPath, writeHeartbeat, type Heartbeat } from './heartbeat.js'
 import { env } from '../env.js'
 import { createKovWatchState, kovWatchTick, type KovWatchOptions } from './kovWatch.js'
 import { createWakeState, wakeTick, type WakeOptions } from './wake.js'
+import { pushForces, sendOrThrow } from '../notify/push.js'
 
 // Persistent daemon — makes Bion a live process so the outbox, watchers, and (later)
 // the Auto Mode loop actually run. Local-while-machine-is-up is the accepted posture; the
@@ -84,7 +85,13 @@ function currentHeartbeat(): Heartbeat {
 
 /** One daemon iteration: drain durable intents, poll watchers, run the tick hook, heartbeat. */
 export async function tick(n: number, opts: DaemonOptions = {}): Promise<Heartbeat> {
-  await drainOutbox() // pending publishes/notifies; safe no-op when the queue is empty
+  try {
+    await drainOutbox({ notify: sendOrThrow }) // pending publishes/notifies; safe no-op when the queue is empty
+  } catch (err) {
+    // a push that cannot go out stays pending and must not cost the tick its wakes; a lost database still fails the tick
+    if (isConnectionError(err)) throw err
+    console.error('[daemon] outbox drain failed, will retry (tick continues):', (err as Error).name)
+  }
   if (opts.watchGit ?? true) await pollGit(watchedRepos(), gitPollState)
   if ((opts.watchTests ?? true) || (opts.watchCI ?? true)) {
     const deps: ReactiveDeps = { kov: new KovAdapter({ mailRoot: opts.reactiveDeps?.mailRoot }), ...opts.reactiveDeps }
@@ -210,6 +217,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<void> {
   let n = 0
   let dbOutage: DbOutage | null = null
   let failures = 0
+  let outagePushed = false
   while (running) {
     n++
     let delay = interval
@@ -218,6 +226,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<void> {
       if (dbOutage) {
         await recordDbOutage(dbOutage, failures)
         dbOutage = null
+        outagePushed = false
       }
       failures = 0
     } catch (err) {
@@ -225,6 +234,11 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<void> {
       console.error('[daemon] tick error:', (err as Error).message)
       if (isConnectionError(err)) {
         dbOutage ??= { lostAt: new Date().toISOString(), code: (err as { code?: string }).code ?? null, message: (err as Error).message }
+        // without the database there are no wakes at all, and nothing else would say so
+        if (!outagePushed && Date.now() - new Date(dbOutage.lostAt).getTime() > 5 * 60_000) {
+          outagePushed = true
+          await pushForces({ title: 'Bion database down', message: `No database since ${dbOutage.lostAt}: no agent can be woken. Check the service postgresql-bion-5433.`, priority: 5, tags: ['bion', 'warning'] }, '', { durable: false })
+        }
       }
       // A tick error is often the cluster mid-crash-recovery (the service's job, not ours — see
       // cluster.ts) — just check whether it's back yet, best-effort; the next tick retries either way.
