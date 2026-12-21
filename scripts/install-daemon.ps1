@@ -17,14 +17,18 @@ $taskName = 'BionDaemon'
 # (Task Scheduler otherwise discards them). The wrapper invokes node --import tsx daemon.ts.
 $psExe = (Get-Command powershell).Source
 $wrapper = Join-Path $repo 'scripts\run-daemon.ps1'
-$action = New-ScheduledTaskAction -Execute $psExe `
-  -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$wrapper`"" -WorkingDirectory $repo
+# Through conhost: started directly, a hidden PowerShell still opens a Windows Terminal window, and closing that would stop the daemon.
+$action = New-ScheduledTaskAction -Execute conhost.exe `
+  -Argument "`"$psExe`" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$wrapper`"" -WorkingDirectory $repo
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+# Interactive: the daemon runs on the logged-in desktop, where the typed notify can find the Claude window. The live task had drifted
+# to a stored password, which Windows runs in session 0 with no desktop (21 Dec 2026).
+$principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
   -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
 
 try {
-  Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+  Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
   Write-Output "[install-daemon] registered scheduled task '$taskName' (AtLogOn, user=$env:USERNAME)"
   Write-Output "[install-daemon] start now with:  schtasks /run /tn $taskName"
 } catch {

@@ -37,7 +37,7 @@ export async function pushForces(input: NotifyInput, dedupKey: string, opts: { d
     let r: NotifyResult | undefined
     if (!env.ntfyUrl || opts.durable === false) r = await sendOrThrow(input)
     else r = await (await import('../db/outbox.js')).notifyDurably(input, dedupKey, { notify: sendOrThrow })
-    outcome = !r ? 'queued' : r.dryRun ? 'dry-run (BION_NTFY_URL not set)' : r.sent ? 'sent' : `refused by ntfy (${r.status})`
+    outcome = !r ? 'queued' : r.dryRun ? 'dry-run (BION_NTFY_URL not set)' : r.sent ? `sent${r.status ? ` (${r.status})` : ''}` : `refused by ntfy (${r.status})`
   } catch (err) {
     outcome = `failed (${(err as Error).name})${opts.durable === false ? '' : ', kept for retry'}` // the name only: a message could carry the URL
   }
