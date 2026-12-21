@@ -1,7 +1,7 @@
 # Secrets / local env — never commit
 .env
-.env.local
-.env.test
+.env.*
+!.env.example
 *.local
 
 # Node

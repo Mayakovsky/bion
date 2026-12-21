@@ -1,3 +1,4 @@
+import '../daemonEnv.js' // first: the daemon's own login, before env.ts looks for one
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { drainOutbox, reconcile, notifyDurably } from '../db/outbox.js'

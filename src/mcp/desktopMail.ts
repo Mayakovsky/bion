@@ -16,9 +16,8 @@ import { agentStatusRows, formatAgentStatus } from '../core/agentStatusView.js'
 // needs, as thin wrappers over the already-built, already-tested sendMail()/pollMail()
 // (src/cli/mail.ts). No mailbox logic lives here.
 //
-// Runs on the real machine (unlike Desktop's sandbox), so it reuses BION_DATABASE_URL/bion_rw —
-// the same connection Kov's CLI already uses. bion_rw has had SELECT+INSERT on
-// message_consumptions since day one (migrations/0002_grants.sql); no new DB role.
+// Runs on the real machine (unlike Desktop's sandbox), on the same login as Kov's CLI: bion_session (.env.session, migration 0018).
+// It reads the login once, at start: after `logins.sh --rotate` the client that launched it must be restarted.
 
 const SEND_MAIL_INPUT = {
   recipient: z

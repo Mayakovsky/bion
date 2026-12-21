@@ -1,3 +1,4 @@
+import '../daemonEnv.js' // first: the phone topic, which env.ts no longer loads
 import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
