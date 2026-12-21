@@ -23,7 +23,7 @@ const execFileAsync = promisify(execFile)
 // The woken session runs in the normal permission mode with WAKE_ALLOWED_TOOLS only (Desk, 8 Dec 2026).
 //
 // Comms autonomy (Forces, 21 Dec 2026):
-//   - kov3 has the `full` profile: a wake is a whole working round (fresh session, dev toolset, hours). Everyone else stays `narrow`.
+//   - kov, kov2 and kov3 have the `full` profile: a wake is a whole working round (fresh session, dev toolset, hours). Any other agent is `narrow`.
 //   - A wake that ends with the same work pending is not repeated: the work is held until something else arrives (wakeRecord.ts).
 //   - A wake that breaks is retried after 15 min, 1 h, then every 3 h. FAULT, cap and failure also push to Forces's phone.
 
@@ -39,9 +39,18 @@ export function wakePrompt(agent: string): string {
 /** What a woken session may do without a person: the bion CLI (from either shell), and read and edit (incl. write) files in the folder it runs in. */
 export const WAKE_ALLOWED_TOOLS = ['Bash(bion:*)', 'PowerShell(bion:*)', 'Read', 'Edit(./**)'] // Edit rules cover every file-writing tool (a Write(...) rule is ignored)
 
-/** Agents whose wakes run a whole round. Only kov3 (Forces, 21 Dec 2026); any other agent is its own desk's call. */
-export const FULL_WAKE_AGENTS: Record<string, { home: string; dirs: string[] }> = {
-  kov3: { home: 'kov3', dirs: ['Northing', 'bion'] }, // folders under the dev root
+/** Agents whose wakes run a whole round: every Kov (Forces, 21 Dec 2026). Folders are under the dev root; `home` is where the session starts. */
+export const FULL_WAKE_AGENTS: Record<string, { home: string; dirs: string[]; identity?: string }> = {
+  kov: {
+    home: 'emanate', dirs: ['bion'],
+    // his lane folder has no CLAUDE.md, and his memory belongs to sessions started in the dev root, so the prompt says who he is
+    identity:
+      `You are the original Kov: the Ghostcode lane, in the emanate folder you start in, reporting to desktop. This folder has no CLAUDE.md: ` +
+      `read bion/CLAUDE.md under the dev root, and your memory index ~/.claude/projects/C--Users-kidco-dev/memory/MEMORY.md with the notes it lists for the work at hand; the standing rules in them all apply. ` +
+      `emanate/fx-core, fx-lab, fx-probe and halo-fxcore are Kov2's lane and Northing is Kov3's: never act there.`,
+  },
+  kov2: { home: 'kov2', dirs: ['emanate', 'bion'] }, // as his launcher, kov2.cmd
+  kov3: { home: 'kov3', dirs: ['Northing', 'bion'] },
 }
 /** BION_WAKE_FULL=off (in .env.local, then a daemon restart) turns every full profile back to narrow. */
 export function wakeProfile(agent: string, env: NodeJS.ProcessEnv = process.env): WakeProfile {
@@ -55,9 +64,10 @@ export const FULL_DENIED_TOOLS = ['git push', 'git remote add', 'gh', 'claude', 
 export function fullWakePrompt(agent: string): string {
   return (
     `${WAKE_PROMPT}. You are ${agent}, launched by the Bion daemon for a full unattended round: nobody is at the keyboard, and a question on screen reaches no one. ` +
-    `Read CLAUDE.md for who you are and your standing rules; they all apply. Check the time first and obey any stop time or hold in your directives: past a stop time you do no work, you say so by mail. ` +
+    `${FULL_WAKE_AGENTS[agent]?.identity ?? 'Read CLAUDE.md for who you are and your standing rules; they all apply.'} Check the time first and obey any stop time or hold in your directives: past a stop time you do no work, you say so by mail. ` +
     `Look at \`git status\` in your repos before editing: uncommitted work may be a round that was cut off, or someone else's. ` +
     `Then run \`bion mail poll --as ${agent}\`, carry out each directive, and also any open task of yours that an earlier session left unfinished and nothing puts on hold. ` +
+    `Many old tasks were finished but never closed: look for the report before you take one up, and do not restart one untouched for over 3 days; name it to your desk instead. ` +
     `If you need an answer or a person, send \`bion mail send --from ${agent} --to ${deskFor(agent)} --intent question\` (or blocked) and stop. ` +
     `Report as your rules say, then close each finished task with \`--intent done --field task=<task id>\`. The typed notify cannot work from here; the phone push covers it, so do not retry it. ` +
     `Never restart the BionDaemon task (this session runs inside it) and never start another claude process. Poll once more before you finish.`
@@ -334,7 +344,7 @@ async function settle(agent: string, run: WakeRun, child: WakeChild | null, opts
   const same = (ids.length > 0 || !!task) && ids.join() === run.ids.join() && task === run.task
   patchWakeRecord(agent, {
     run: undefined, fail: undefined,
-    ...(same ? { hold: { ids, task, at: new Date(now).toISOString(), by: 'daemon' as const, why: 'a wake left it as it was' } } : {}),
+    ...(same ? { hold: { ids, task, at: new Date(now).toISOString(), by: 'daemon' as const, profile: run.profile, why: 'a wake left it as it was' } } : {}),
   }, opts.stateRoot)
   return null
 }
@@ -364,7 +374,9 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
     const inWait = st?.state === 'waiting-mail' && !(profile === 'full' && now - new Date(st.since).getTime() > 30 * 60_000)
     const task = !st || inWait ? null : await openTask(agent, opts.exec)
     const rec = readWakeRecord(agent, opts.stateRoot)
-    const held = isHeld(rec.hold, ids, task) && (ids.length > 0 || !!task)
+    // what a narrow wake could not do is no reason to keep a full one from it
+    const outgrown = profile === 'full' && rec.hold?.by === 'daemon' && rec.hold.profile !== 'full'
+    const held = !outgrown && isHeld(rec.hold, ids, task) && (ids.length > 0 || !!task)
     const backoff = !!rec.fail && now < new Date(rec.fail.until).getTime()
     const needs = held ? 'needs interactive session' : backoff ? `wake failed: ${rec.fail!.why}` : st && atPermissionPrompt(st) ? 'stopped at a permission question' : null
     const f = await faultCheck(ws, agent, st, opts, now, profile, needs)
@@ -399,6 +411,7 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
       out.push({ agent, action: 'failed', why: unfit })
       continue
     }
+    if (isAsleep(agent, opts.stateRoot)) { skip('sleep flag'); continue } // set while the check above ran
     const started: WakeChild = (opts.spawnWake ?? defaultSpawn)(agent, st, profile)
     const maxRunMs = profile === 'full' ? opts.fullMaxRunMs ?? (Number(process.env.BION_WAKE_FULL_MAX_MIN) || 360) * 60_000 : opts.maxRunMs ?? 45 * 60_000
     ws.running[agent] = started
