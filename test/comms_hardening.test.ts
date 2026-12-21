@@ -221,7 +221,7 @@ describe('daemon wake (H5)', () => {
     expect(h.spawned).toEqual([])
   })
 
-  it('an open task alone wakes an idle or down agent; a running wake is not doubled; with new mail each time, 3 wakes an hour then one cap packet', async () => {
+  it('an open task alone wakes an idle or down agent; a running wake is not doubled; new mail always wakes, however many wakes the hour had; over 6 one phone alarm an hour', async () => {
     const h = harness()
     const agent = `w-${randomUUID().slice(0, 6)}`
     base(h.stateRoot, agent, 'down', 20)
@@ -233,15 +233,20 @@ describe('daemon wake (H5)', () => {
     expect(d1[0]!.action).toBe('woke')
     expect((await wakeTick(ws, { ...h.opts, agents: [agent] }, (t += 60_000)))[0]!.why).toBe('a wake is still running')
     running.exitCode = 0
-    drop(h.mailRoot, agent)
-    expect((await wakeTick(ws, { ...h.opts, agents: [agent] }, (t += 60_000)))[0]!.action).toBe('woke')
-    drop(h.mailRoot, agent)
-    expect((await wakeTick(ws, { ...h.opts, agents: [agent] }, (t += 60_000)))[0]!.action).toBe('woke')
-    drop(h.mailRoot, agent)
-    expect((await wakeTick(ws, { ...h.opts, agents: [agent] }, (t += 60_000)))[0]!.action).toBe('cap')
-    expect((await wakeTick(ws, { ...h.opts, agents: [agent] }, (t += 60_000)))[0]!.action).toBe('cap')
-    expect(h.sent.filter((s) => s.includes(' status wake cap hit'))).toHaveLength(1)
-    expect(h.spawned).toHaveLength(3)
+    const pushes: string[] = []
+    const opts = { ...h.opts, agents: [agent], push: async (title: string, message: string) => { pushes.push(`${title}: ${message}`) } }
+    for (let n = 2; n <= 10; n++) {
+      drop(h.mailRoot, agent)
+      expect((await wakeTick(ws, opts, (t += 60_000)))[0]!.action).toBe('woke')
+      expect(pushes).toHaveLength(n > 6 ? 1 : 0)
+    }
+    expect(pushes[0]).toBe(`Bion: ${agent} woken 7 times: ${agent} was woken 7 times in the last hour. Nothing is blocked.`)
+    expect(h.spawned).toHaveLength(10)
+    expect(h.sent.filter((s) => !s.includes(` status woke ${agent}: `))).toEqual([]) // no cap packet
+    // the brake that stays: the same work left as it was is held, not woken for again
+    expect((await wakeTick(ws, opts, (t += 60_000)))[0]!.why).toMatch(/^held: /)
+    for (let n = 0; n < 7; n++) { drop(h.mailRoot, agent); await wakeTick(ws, opts, (t += n ? 60_000 : 3_600_000)) }
+    expect(pushes).toHaveLength(2) // a new hour over the threshold alarms again
   })
 
   it('the wake command resumes the agent\'s own session in its start folder, in the configured permission mode', () => {

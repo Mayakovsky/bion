@@ -19,8 +19,8 @@ const execFileAsync = promisify(execFile)
 // Comms hardening H5 (C2, BION-COMMS-HARDENING-KOV-directive.md): the daemon's backstop for a silent implementer. Each tick, an agent
 // that has been idle, down, waiting or waiting-mail for over 2 minutes (Forces, 21 Dec 2026; was 10) while it has unread mail (or, unless it is inside a mail wait,
 // an open task) is woken: `claude --resume <its session> -p "bion: poll mail and act. You are <agent> ..." --permission-mode default --allowedTools <bion, Read, Edit, Write>` (a fresh session when none is known) in the folder its session started in. One
-// `agent.wake` event and a status packet to its Desktop per wake. At most 3 wakes per agent per hour (then one `blocked` packet
-// "wake cap hit"), never while it is working, never while a wake it started is still running, never with the sleep flag set.
+// `agent.wake` event and a status packet to its Desktop per wake. No limit on wakes per hour (Forces, 21 Dec 2026, msg 5c5a2e21: alarm, never
+// block): over 6 in an hour push one line to his phone and the wakes go on. Never while it is working, never while a wake it started is still running, never with the sleep flag set.
 // The woken session runs in the normal permission mode with WAKE_ALLOWED_TOOLS only (Desk, 8 Dec 2026).
 //
 // Comms autonomy (Forces, 21 Dec 2026):
@@ -28,7 +28,7 @@ const execFileAsync = promisify(execFile)
 //   - Every full wake streams its transcript to .bion/wake (wakeLog.ts); `bion watch <agent>` shows it live.
 //   - A wake that ends with the same work pending is not repeated: the work is held until something else arrives (wakeRecord.ts).
 //   - A task a round parks (`bion task park`) wakes nothing until its stated time or new mail (Desktop, msg 13e8bdfe).
-//   - A wake that breaks is retried after 15 min, 1 h, then every 3 h. FAULT, cap and failure also push to Forces's phone.
+//   - A wake that breaks is retried after 15 min, 1 h, then every 3 h. FAULT, the wake alarm and failure also push to Forces's phone.
 
 export const WAKE_PROMPT = 'bion: poll mail and act'
 /** The wake prompt names the agent and its poll command, so a session that starts without context still knows who it is. */
@@ -83,8 +83,8 @@ export interface WakeOptions {
   agents?: string[]
   /** How long the agent must have been quiet. Default 2 minutes. */
   quietMs?: number
-  /** Wakes per agent per rolling hour. Default 3. */
-  capPerHour?: number
+  /** More wakes than this per agent in a rolling hour push an alarm to the phone; they never stop a wake. Default 6. */
+  alarmPerHour?: number
   stateRoot?: string
   mailRoot?: string
   exec?: Executor
@@ -117,19 +117,20 @@ export type WakeChild = (ChildProcess | { pid?: number; exitCode: number | null;
 
 export interface WakeState {
   history: Record<string, number[]>
-  capNotifiedAt: Record<string, number>
+  /** when each agent's wake alarm was last pushed: once an hour at most */
+  alarmedAt: Record<string, number>
   running: Record<string, WakeChild>
   /** rule C: the fault each agent was last notified for ('' = none open); a fault notifies once, again only after it clears */
   fault: Record<string, string>
 }
 
 export function createWakeState(): WakeState {
-  return { history: {}, capNotifiedAt: {}, running: {}, fault: {} }
+  return { history: {}, alarmedAt: {}, running: {}, fault: {} }
 }
 
 export interface WakeDecision {
   agent: string
-  action: 'skip' | 'woke' | 'cap' | 'fault' | 'failed'
+  action: 'skip' | 'woke' | 'fault' | 'failed'
   why: string
 }
 
@@ -369,7 +370,7 @@ async function settle(agent: string, run: WakeRun, child: WakeChild | null, opts
 export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date.now()): Promise<WakeDecision[]> {
   const out: WakeDecision[] = []
   const quietMs = opts.quietMs ?? 2 * 60_000
-  const cap = opts.capPerHour ?? 3
+  const alarmAt = opts.alarmPerHour ?? 6
   const send = opts.sendPacket ?? defaultSend
   for (const agent of opts.agents ?? ['kov', 'kov2', 'kov3']) {
     const skip = (why: string) => out.push({ agent, action: 'skip', why })
@@ -416,17 +417,6 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
     const unread = ids.length
     const hist = (ws.history[agent] ?? []).filter((t) => now - t < 3_600_000)
     ws.history[agent] = hist
-    if (hist.length >= cap) {
-      if (!(ws.capNotifiedAt[agent] && now - ws.capNotifiedAt[agent]! < 3_600_000)) {
-        ws.capNotifiedAt[agent] = now
-        await recordEvent({ kind: 'agent.wake.cap', source: 'daemon:wake', payload: { agent, wakes: hist.length, unread, task }, dedupKey: `agent.wake.cap:${agent}:${now}` }, opts.exec).catch(() => {})
-        // `status`, never `blocked`: a blocked packet from the agent parks the task it names, and the daemon must not park an agent's work
-        await send(agent, 'status', `wake cap hit: ${hist.length} wakes in an hour, ${agent} still silent`, { state: st.state, unread: String(unread), task: task ?? 'none' }).catch(() => {})
-        await push(opts, `Bion: ${agent} wake cap`, `${hist.length} wakes in an hour and ${agent} still has work pending.`, `notify:agent.wake.cap:${agent}:${now}`)
-      }
-      out.push({ agent, action: 'cap', why: `${hist.length} wakes this hour` })
-      continue
-    }
     const unfit = await (opts.preflight ?? (opts.spawnWake ? async () => null : defaultPreflight))(profile)
     if (unfit) {
       await recordFailure(agent, unfit, opts, now)
@@ -455,6 +445,11 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
     await recordEvent({ kind: 'agent.wake', source: 'daemon:wake', payload: { agent, profile, state: st.state, since: st.since, unread, task, session_id: started.wakeSession ?? st.session_id, pid: started.pid ?? null }, dedupKey: `agent.wake:${agent}:${now}` }, opts.exec).catch(() => {})
     await send(agent, 'status', `woke ${agent}: ${why}`, { state: 'woken', unread: String(unread), task: task ?? 'none' }).catch(() => {})
     out.push({ agent, action: 'woke', why })
+    if (hist.length > alarmAt && !(now - (ws.alarmedAt[agent] ?? -Infinity) < 3_600_000)) {
+      ws.alarmedAt[agent] = now
+      await recordEvent({ kind: 'agent.wake.alarm', source: 'daemon:wake', payload: { agent, wakes: hist.length, unread, task }, dedupKey: `agent.wake.alarm:${agent}:${now}` }, opts.exec).catch(() => {})
+      await push(opts, `Bion: ${agent} woken ${hist.length} times`, `${agent} was woken ${hist.length} times in the last hour. Nothing is blocked.`, `notify:agent.wake.alarm:${agent}:${now}`)
+    }
   }
   return out
 }
