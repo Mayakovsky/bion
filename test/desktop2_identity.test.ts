@@ -32,6 +32,7 @@ describe('desktop2 identity', () => {
     expect(desktopIdentity({})).toBe('desktop')
     expect(desktopIdentity({ BION_AGENT: 'desktop2' })).toBe('desktop2')
     expect(desktopIdentity({ BION_AGENT: 'desktop3' })).toBe('desktop3')
+    expect(desktopIdentity({ BION_AGENT: 'desktop4' })).toBe('desktop4')
     expect(desktopIdentity({ BION_AGENT: 'kov' })).toBe('desktop') // not a Desktop identity: ignored
   })
 
@@ -74,5 +75,19 @@ describe('desktop2 identity', () => {
     expect(asDesktop3.consumed).toHaveLength(1)
     expect(asDesktop3.consumed[0]!.message.recipient).toBe('desktop3')
     expect(unread(root, 'desktop3')).toHaveLength(0)
+  })
+
+  it('desktop4 (Emote Design Suite): a packet from kov4 lands only in desktop4/unread; desktop, desktop2 and desktop3 never consume it', async () => {
+    const note = `d4-${randomUUID().slice(0, 8)}`
+    await sendMail({ from: 'kov4', to: 'desktop4', intent: 'status', refs: [], fields: { topic: 'd4' }, note })
+    expect(unread(root, 'desktop4')).toHaveLength(1)
+    expect((await pollMail({ as: 'desktop' })).consumed).toHaveLength(0)
+    expect((await pollMail({ as: 'desktop2' })).consumed).toHaveLength(0)
+    expect((await pollMail({ as: 'desktop3' })).consumed).toHaveLength(0)
+    expect(unread(root, 'desktop4')).toHaveLength(1) // untouched
+    const asDesktop4 = await pollMail({ as: 'desktop4' })
+    expect(asDesktop4.consumed).toHaveLength(1)
+    expect(asDesktop4.consumed[0]!.message.recipient).toBe('desktop4')
+    expect(unread(root, 'desktop4')).toHaveLength(0)
   })
 })
