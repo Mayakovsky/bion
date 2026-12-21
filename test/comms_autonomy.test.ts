@@ -12,6 +12,7 @@ import {
   type WakeChild, type WakeOptions,
 } from '../src/daemon/wake.js'
 import { pushForces, pushLogLine, sendOrThrow } from '../src/notify/push.js'
+import { undeliveredPush } from '../src/cli/mail.js'
 import { env } from '../src/env.js'
 
 // Comms autonomy (BION-COMMS-AUTONOMY-KOV3-DIRECTIVE.md, 21 Dec 2026)
@@ -260,6 +261,15 @@ describe('phone push (Part C)', () => {
     await drainOutbox({ notify: sendOrThrow })
     expect(got).toBeGreaterThan(0)
     expect((await query(`SELECT status FROM outbox WHERE dedup_key = $1`, [key])).rows[0]!.status).toBe('done')
+  })
+
+  it('a mail Desktop was not told about: a daemon-launched round pushes its report once, not its closing done; no note leaves the machine', () => {
+    const m = (intent: string) => ({ from: 'kov3', to: 'desktop3', intent, note: 'private words' })
+    expect(undeliveredPush(m('report'), 'abcdef12-x', {})!.title).toBe('Bion: desktop3 was not told')
+    expect(undeliveredPush(m('done'), 'abcdef12-x', {})).not.toBeNull()
+    expect(undeliveredPush(m('report'), 'abcdef12-x', { BION_WAKE: 'full' })!.title).toBe('Bion: kov3 sent a report')
+    expect(undeliveredPush(m('done'), 'abcdef12-x', { BION_WAKE: 'full' })).toBeNull()
+    expect(JSON.stringify(undeliveredPush(m('report'), 'abcdef12-x', {}))).not.toContain('private')
   })
 
   it('a 503 is retried, a 403 is final', async () => {
