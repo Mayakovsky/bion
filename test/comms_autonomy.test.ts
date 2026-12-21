@@ -267,6 +267,29 @@ describe('one lane, one session', () => {
     expect(wakeLaneNotice('kov3', root)).toBeNull()
   })
 
+  it('the Stop gate does not order an interactive session to poll while a full wake holds the lane; it does once the wake is over', async () => {
+    const { runHook } = await import('../src/cli/hook.js')
+    const root = tmp('bion-st-'), mail = tmp('bion-mail-')
+    const keep = { s: process.env.BION_STATE_DIR, m: process.env.BION_MAIL_ROOT }
+    process.env.BION_STATE_DIR = root; process.env.BION_MAIL_ROOT = mail
+    const w = process.stdout.write
+    const stop = async () => {
+      let out = ''
+      ;(process.stdout as any).write = (s: string) => ((out += s), true)
+      try { await runHook('stop', 'kov3', { session_id: 'mine', cwd: root }) } finally { process.stdout.write = w }
+      return JSON.parse(out)
+    }
+    try {
+      drop(mail, 'kov3')
+      patchWakeRecord('kov3', { run: { pid: process.pid, startedAt: new Date().toISOString(), maxRunMs: 60 * MIN, profile: 'full', sessionId: 's', log: null, ids: [], task: null } })
+      expect(await stop()).toEqual({})
+      patchWakeRecord('kov3', { run: undefined })
+      expect((await stop()).decision).toBe('block')
+    } finally {
+      for (const [k, v] of [['BION_STATE_DIR', keep.s], ['BION_MAIL_ROOT', keep.m]] as const) if (v === undefined) delete process.env[k]; else process.env[k] = v
+    }
+  })
+
   it('the daemon lock: a live pid with an old heartbeat is a reused pid, and is reclaimed', () => {
     const d = tmp('bion-lock-'), p = join(d, 'daemon.pid')
     const beat = (minsAgo: number) => writeFileSync(join(d, 'heartbeat.json'), JSON.stringify({ pid: 111, ts: new Date(Date.now() - minsAgo * MIN).toISOString(), tick: 1 }))
