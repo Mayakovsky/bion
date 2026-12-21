@@ -4,9 +4,9 @@ import { liveNotifyLine, runLiveNotify, type SendArgs } from '../src/cli/mail.js
 const base: SendArgs = { from: 'kov', to: 'desktop', intent: 'report', refs: [], fields: {}, note: 'all done' }
 
 describe('live-notify: content mails only (Desk 11 Dec spec)', () => {
-  it('content intents to desktop, desktop2 or desktop3 get one line: the mail id and its note', () => {
+  it('content intents to desktop, desktop2, desktop3 or desktop4 get one line: the mail id and its note', () => {
     for (const intent of ['report', 'answer', 'question', 'blocked', 'need', 'ready', 'done']) {
-      for (const to of ['desktop', 'desktop2', 'desktop3']) {
+      for (const to of ['desktop', 'desktop2', 'desktop3', 'desktop4']) {
         expect(liveNotifyLine({ ...base, intent, to }, 'abcdef12-3456')).toBe(`[kov] mail abcdef12 (${intent}): all done`)
       }
     }

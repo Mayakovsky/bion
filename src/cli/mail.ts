@@ -71,7 +71,7 @@ export interface SendArgs {
 }
 
 const SEND_USAGE =
-  'usage: bion mail send --from <kov|kov2|kov3|desktop|desktop2|desktop3> --to <kov|kov2|kov3|desktop|desktop2|desktop3> --intent <opcode> ' +
+  'usage: bion mail send --from <kov|kov2|kov3|kov4|desktop|desktop2|desktop3|desktop4> --to <kov|kov2|kov3|kov4|desktop|desktop2|desktop3|desktop4> --intent <opcode> ' +
   '[--refs a,b,c] [--field k=v ...] [--note "<text>"] [--thread <id>] [--type <type>] [--summary <text>] ' +
   '[--project <id>]'
 
@@ -105,14 +105,14 @@ export interface PollArgs {
 
 export function parsePollArgs(argv: string[]): PollArgs {
   const { flags } = parseMailArgv(argv)
-  if (!flags.as) throw new Error('usage: bion mail poll --as <kov|kov2|kov3|desktop|desktop2|desktop3>')
+  if (!flags.as) throw new Error('usage: bion mail poll --as <kov|kov2|kov3|kov4|desktop|desktop2|desktop3|desktop4>')
   return { as: flags.as }
 }
 
-/** Implementer instances: `kov`, plus `kov2` (Desktop's FX Lab partner, migration 0014) and `kov3` (Northing, migration 0016). */
-export const IMPLEMENTER_IDS = ['kov', 'kov2', 'kov3'] as const
-/** Desktop identities: `desktop` (the final10 loop), plus `desktop2` (the FX Lab conversation, migration 0015) and `desktop3` (Northing, migration 0017). */
-export const DESKTOP_IDS = ['desktop', 'desktop2', 'desktop3'] as const
+/** Implementer instances: `kov`, plus `kov2` (Desktop's FX Lab partner, migration 0014), `kov3` (Northing, migration 0016) and `kov4` (Emote Design Suite, migration 0019). */
+export const IMPLEMENTER_IDS = ['kov', 'kov2', 'kov3', 'kov4'] as const
+/** Desktop identities: `desktop` (the final10 loop), plus `desktop2` (the FX Lab conversation, migration 0015), `desktop3` (Northing, migration 0017) and `desktop4` (Emote Design Suite, migration 0020). */
+export const DESKTOP_IDS = ['desktop', 'desktop2', 'desktop3', 'desktop4'] as const
 
 function adapterFor(id: string, mailRoot?: string): AgentAdapter {
   if ((IMPLEMENTER_IDS as readonly string[]).includes(id)) return new KovAdapter({ mailRoot, id })

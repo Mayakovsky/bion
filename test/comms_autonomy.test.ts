@@ -51,10 +51,10 @@ function harness(profile: 'full' | 'narrow') {
 
 describe('wake profiles (Part A)', () => {
   it('every Kov is full, no Desktop is; BION_WAKE_FULL=off turns them all back', () => {
-    const kovs = ['kov', 'kov2', 'kov3']
-    expect(kovs.map((a) => wakeProfile(a, {}))).toEqual(['full', 'full', 'full'])
-    expect(kovs.map((a) => wakeProfile(a, { BION_WAKE_FULL: 'off' }))).toEqual(['narrow', 'narrow', 'narrow'])
-    expect(['desktop', 'desktop2', 'desktop3'].map((a) => wakeProfile(a, {}))).toEqual(['narrow', 'narrow', 'narrow'])
+    const kovs = ['kov', 'kov2', 'kov3', 'kov4']
+    expect(kovs.map((a) => wakeProfile(a, {}))).toEqual(['full', 'full', 'full', 'full'])
+    expect(kovs.map((a) => wakeProfile(a, { BION_WAKE_FULL: 'off' }))).toEqual(['narrow', 'narrow', 'narrow', 'narrow'])
+    expect(['desktop', 'desktop2', 'desktop3', 'desktop4'].map((a) => wakeProfile(a, {}))).toEqual(['narrow', 'narrow', 'narrow', 'narrow'])
   })
 
   it('each Kov has the same rails, and his own home, folders, desk and identity', () => {
@@ -62,11 +62,14 @@ describe('wake profiles (Part A)', () => {
     const rails = (a: string) => { const x = args(a).args; return [x.includes('--resume'), x[x.indexOf('--permission-mode') + 1], x.slice(x.indexOf('--allowedTools'))] }
     expect(rails('kov')).toEqual(rails('kov3'))
     expect(rails('kov2')).toEqual(rails('kov3'))
+    expect(rails('kov4')).toEqual(rails('kov3'))
     const place = (a: string) => { const w = args(a); return [w.cwd, ...w.args.slice(w.args.indexOf('--add-dir') + 1, w.args.indexOf('--allowedTools'))] }
-    expect(place('kov')).toEqual(['emanate', 'bion'].map((d) => join('C:/dev', d)))
+    expect(place('kov')).toEqual(['emanate', 'kov', 'bion'].map((d) => join('C:/dev', d)))
+    expect(place('kov4')).toEqual(['kov4', 'emote-suite', 'bion'].map((d) => join('C:/dev', d)))
     expect(place('kov2')).toEqual(['kov2', 'emanate', 'bion'].map((d) => join('C:/dev', d)))
-    expect(['kov', 'kov2', 'kov3'].map((a) => FULL_WAKE_AGENTS[a]!.consoleTask)).toEqual(['BionConsole-kov', 'BionConsole-kov2', undefined]) // kov3's stands
-    expect(fullWakePrompt('kov')).toMatch(/You are kov,.*Ghostcode.*has no CLAUDE\.md.*Kov2's lane.*--as kov`.*--to desktop --intent/s)
+    expect(['kov', 'kov2', 'kov3', 'kov4'].map((a) => FULL_WAKE_AGENTS[a]!.consoleTask)).toEqual(['BionConsole-kov', 'BionConsole-kov2', undefined, 'BionConsole-kov4']) // kov3's stands
+    expect(fullWakePrompt('kov')).toMatch(/You are kov,.*Ghostcode.*kov\/CLAUDE\.md.*Kov2's lane.*--as kov`.*--to desktop --intent/s)
+    expect(fullWakePrompt('kov4')).toMatch(/You are kov4,.*Read CLAUDE\.md.*--as kov4`.*--to desktop4 --intent/s)
     expect(fullWakePrompt('kov2')).toMatch(/You are kov2,.*Read CLAUDE\.md.*--as kov2`.*--to desktop2 --intent/s)
   })
 

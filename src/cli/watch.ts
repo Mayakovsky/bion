@@ -4,7 +4,7 @@ import { isAsleep, readState, unreadCount } from '../core/agentState.js'
 import { LineTail, newestLog, parseLine, readResult, wakeLogDir, type WakeLogLine } from '../core/wakeLog.js'
 import { liveWakeRun, readWakeRecord } from '../core/wakeRecord.js'
 
-// `bion watch <agent> [--once]`: a console per Kov (Forces, 21 Dec 2026): kov3's stands; kov's and kov2's open for a round and close with it (--once). It shows the agent's daemon-launched rounds as they run
+// `bion watch <agent> [--once]`: a console per Kov (Forces, 21 Dec 2026): kov3's stands; kov's, kov2's and kov4's open for a round and close with it (--once). It shows the agent's daemon-launched rounds as they run
 // and an idle banner between them. It only reads files: closing it, or restarting the daemon, changes nothing for either side.
 // scripts/install-consoles.ps1 sets them up.
 
@@ -137,7 +137,7 @@ const isMain = !!process.argv[1] && resolve(process.argv[1]) === resolve(fileURL
 if (isMain) {
   const agent = process.argv[2] ?? ''
   if (!/^kov\d*$/.test(agent)) {
-    console.error('usage: bion watch <kov|kov2|kov3> [--once]')
+    console.error('usage: bion watch <kov|kov2|kov3|kov4> [--once]')
     process.exit(1)
   }
   const w = watch(agent)

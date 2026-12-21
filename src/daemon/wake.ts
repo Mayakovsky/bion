@@ -24,7 +24,7 @@ const execFileAsync = promisify(execFile)
 // The woken session runs in the normal permission mode with WAKE_ALLOWED_TOOLS only (Desk, 8 Dec 2026).
 //
 // Comms autonomy (Forces, 21 Dec 2026):
-//   - kov, kov2 and kov3 have the `full` profile: a wake is a whole working round (fresh session, dev toolset, hours). Any other agent is `narrow`.
+//   - kov, kov2, kov3 and kov4 have the `full` profile: a wake is a whole working round (fresh session, dev toolset, hours). Any other agent is `narrow`.
 //   - Every full wake streams its transcript to .bion/wake (wakeLog.ts); `bion watch <agent>` shows it live.
 //   - A wake that ends with the same work pending is not repeated: the work is held until something else arrives (wakeRecord.ts).
 //   - A task a round parks (`bion task park`) wakes nothing until its stated time or new mail (Desktop, msg 13e8bdfe).
@@ -45,15 +45,16 @@ export const WAKE_ALLOWED_TOOLS = ['Bash(bion:*)', 'PowerShell(bion:*)', 'Read',
 /** Agents whose wakes run a whole round: every Kov (Forces, 21 Dec 2026). Folders are under the dev root; `home` is where the session starts. */
 export const FULL_WAKE_AGENTS: Record<string, { home: string; dirs: string[]; identity?: string; consoleTask?: string }> = {
   kov: {
-    home: 'emanate', dirs: ['bion'], consoleTask: 'BionConsole-kov', // scripts/install-consoles.ps1; kov3's console is a standing one
-    // his lane folder has no CLAUDE.md, and his memory belongs to sessions started in the dev root, so the prompt says who he is
+    home: 'emanate', dirs: ['kov', 'bion'], consoleTask: 'BionConsole-kov', // scripts/install-consoles.ps1; kov3's console is a standing one
+    // his lane folder's CLAUDE.md only points to kov/CLAUDE.md, and his memory belongs to sessions started in the dev root, so the prompt says who he is
     identity:
-      `You are the original Kov: the Ghostcode lane, in the emanate folder you start in, reporting to desktop. This folder has no CLAUDE.md: ` +
-      `read bion/CLAUDE.md under the dev root, and your memory index ~/.claude/projects/C--Users-kidco-dev/memory/MEMORY.md with the notes it lists for the work at hand; the standing rules in them all apply. ` +
+      `You are the original Kov: the Ghostcode lane, in the emanate folder you start in, reporting to desktop. Your identity and standing rules are in kov/CLAUDE.md under the dev root: read it first. ` +
+      `Then read bion/CLAUDE.md there, and your memory index ~/.claude/projects/C--Users-kidco-dev/memory/MEMORY.md with the notes it lists for the work at hand; the standing rules in them all apply. ` +
       `emanate/fx-core, fx-lab, fx-probe and halo-fxcore are Kov2's lane and Northing is Kov3's: never act there.`,
   },
   kov2: { home: 'kov2', dirs: ['emanate', 'bion'], consoleTask: 'BionConsole-kov2' }, // as his launcher, kov2.cmd
   kov3: { home: 'kov3', dirs: ['Northing', 'bion'] },
+  kov4: { home: 'kov4', dirs: ['emote-suite', 'bion'], consoleTask: 'BionConsole-kov4' },
 }
 /** BION_WAKE_FULL=off (in .env.local, then a daemon restart) turns every full profile back to narrow. */
 export function wakeProfile(agent: string, env: NodeJS.ProcessEnv = process.env): WakeProfile {
@@ -372,7 +373,7 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
   const quietMs = opts.quietMs ?? 2 * 60_000
   const alarmAt = opts.alarmPerHour ?? 6
   const send = opts.sendPacket ?? defaultSend
-  for (const agent of opts.agents ?? ['kov', 'kov2', 'kov3']) {
+  for (const agent of opts.agents ?? ['kov', 'kov2', 'kov3', 'kov4']) {
     const skip = (why: string) => out.push({ agent, action: 'skip', why })
     const profile = (opts.profileFor ?? wakeProfile)(agent)
     const child = ws.running[agent]
