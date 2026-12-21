@@ -32,6 +32,17 @@ describe('the environment of a session the daemon starts', () => {
     expect(wakeEnv('kov3', daemon, 'full')).toEqual({ PATH: 'p', APPDATA: 'a', BION_STATE_DIR: 's', BION_AGENT: 'kov3', BION_WAKE: 'full' })
     expect(wakeEnv('desktop2', daemon)).toEqual({ PATH: 'p', APPDATA: 'a', BION_STATE_DIR: 's', BION_AGENT: 'desktop2' })
   })
+
+  it('has no secret of the user\'s either: tokens, keys and passwords stay behind, look-alikes and Claude\'s own login pass (ruling ef2c4af3)', () => {
+    const user = {
+      PATH: 'p', SUPABASE_ACCESS_TOKEN: 'x', GITHUB_TOKEN: 'x', GH_TOKEN: 'x', ANTHROPIC_API_KEY: 'x', OPENAI_APIKEY: 'x', AWS_SECRET_ACCESS_KEY: 'x',
+      AWS_ACCESS_KEY: 'x', PGPASSWORD: 'x', DB_PASSWD: 'x', SAM_API_KEY: 'x', GOOGLE_APPLICATION_CREDENTIALS: 'x', SOME_PAT: 'x', claude_code_oauth_token: 'x', CLAUDE_CODE_OAUTH_TOKEN: 'o',
+      GIT_ASKPASS: 'g', KEYBOARD_LAYOUT: 'k', TOKENIZERS_PARALLELISM: 't', PASSWORD_HINT_FILE: 'h', PATHEXT: 'e',
+    }
+    expect(wakeEnv('kov3', user, 'full')).toEqual({
+      PATH: 'p', GIT_ASKPASS: 'g', KEYBOARD_LAYOUT: 'k', TOKENIZERS_PARALLELISM: 't', PASSWORD_HINT_FILE: 'h', PATHEXT: 'e', CLAUDE_CODE_OAUTH_TOKEN: 'o', BION_AGENT: 'kov3', BION_WAKE: 'full',
+    })
+  })
 })
 
 describe('bion_session', () => {
