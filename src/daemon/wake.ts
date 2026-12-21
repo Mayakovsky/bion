@@ -16,7 +16,7 @@ import type { Executor } from '../db/pool.js'
 const execFileAsync = promisify(execFile)
 
 // Comms hardening H5 (C2, BION-COMMS-HARDENING-KOV-directive.md): the daemon's backstop for a silent implementer. Each tick, an agent
-// that has been idle, down, waiting or waiting-mail for over 10 minutes while it has unread mail (or, unless it is inside a mail wait,
+// that has been idle, down, waiting or waiting-mail for over 2 minutes (Forces, 21 Dec 2026; was 10) while it has unread mail (or, unless it is inside a mail wait,
 // an open task) is woken: `claude --resume <its session> -p "bion: poll mail and act. You are <agent> ..." --permission-mode default --allowedTools <bion, Read, Edit, Write>` (a fresh session when none is known) in the folder its session started in. One
 // `agent.wake` event and a status packet to its Desktop per wake. At most 3 wakes per agent per hour (then one `blocked` packet
 // "wake cap hit"), never while it is working, never while a wake it started is still running, never with the sleep flag set.
@@ -77,7 +77,7 @@ export function fullWakePrompt(agent: string): string {
 
 export interface WakeOptions {
   agents?: string[]
-  /** How long the agent must have been quiet. Default 10 minutes. */
+  /** How long the agent must have been quiet. Default 2 minutes. */
   quietMs?: number
   /** Wakes per agent per rolling hour. Default 3. */
   capPerHour?: number
@@ -348,7 +348,7 @@ async function settle(agent: string, run: WakeRun, child: WakeChild | null, opts
 
 export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date.now()): Promise<WakeDecision[]> {
   const out: WakeDecision[] = []
-  const quietMs = opts.quietMs ?? 10 * 60_000
+  const quietMs = opts.quietMs ?? 2 * 60_000
   const cap = opts.capPerHour ?? 3
   const send = opts.sendPacket ?? defaultSend
   for (const agent of opts.agents ?? ['kov', 'kov2', 'kov3']) {
