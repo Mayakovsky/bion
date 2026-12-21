@@ -158,10 +158,18 @@ export function fullWakeCommand(agent: string, sessionId: string, env: NodeJS.Pr
 
 /** The only BION_ settings a session gets from the daemon: where things are. Everything else (logins, phone topic, modes) stays behind (R9, 21 Dec 2026). */
 const SESSION_VARS = new Set(['BION_REPO', 'BION_DEV_ROOT', 'BION_STATE_DIR', 'BION_MAIL_ROOT', 'BION_WAKE_DIR', 'BION_LIVE_NOTIFY', 'BION_PGBIN'])
-/** The environment of a wake: what a window opened by hand would have, minus any Claude Code session the daemon was started from (a wake is a standalone session), plus BION_AGENT. */
+/** A secret by its name: a token, key, password or credential. SUPABASE_ACCESS_TOKEN is a Windows user variable, so the daemon has it and rounds got it (ruling ef2c4af3, 21 Dec 2026). */
+const SECRET_NAME = /(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CREDENTIALS?|_PAT)$/i
+/** Secrets a session needs: only Claude's own subscription login, if it is ever given as a variable (today it lives in a file). Add a name here only with Desktop's word. */
+export const SESSION_SECRET_NEEDS = new Set<string>(['CLAUDE_CODE_OAUTH_TOKEN'])
+export function isSessionSecret(name: string): boolean {
+  return SECRET_NAME.test(name) && !SESSION_SECRET_NEEDS.has(name)
+}
+/** The environment of a wake: what a window opened by hand would have, minus any Claude Code session the daemon was started from (a wake is a standalone session) and any secret not on the need list, plus BION_AGENT. */
 export function wakeEnv(agent: string, env: NodeJS.ProcessEnv = process.env, profile: WakeProfile = 'narrow'): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {}
   for (const [k, v] of Object.entries(env)) {
+    if (isSessionSecret(k)) continue
     if (/^BION_/i.test(k) ? SESSION_VARS.has(k) : !/^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_(SESSION|CHILD|MESSAGING|SSE_PORT|ENTRYPOINT|EXECPATH))/.test(k)) out[k] = v
   }
   out.BION_AGENT = agent
