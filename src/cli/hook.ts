@@ -61,6 +61,11 @@ export async function runHook(event: HookEvent, argAgent: string, hook: Record<s
       return
     }
     case 'stop': {
+      // a daemon round holds this agent's lane and its mail: the gate must not order this session to poll what it was told to leave
+      if (process.env.BION_WAKE !== 'full' && wakeLaneNotice(agent)) {
+        process.stdout.write('{}\n')
+        return
+      }
       const d = await gate(agent, { session_id: session, cwd, stop_hook_active: hook.stop_hook_active === true }, {
         exec,
         autoReport: () => status(agent, lastAssistantText(hook) || 'turn ended'),
