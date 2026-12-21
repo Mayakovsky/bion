@@ -230,7 +230,7 @@ describe('a wake that breaks', () => {
     const d = tmp('bion-log-')
     const run = (o: object | string, exitCode: number | null, extra = {}) => {
       const p = join(d, `${randomUUID()}.log`)
-      writeFileSync(p, typeof o === 'string' ? o : `noise\n${JSON.stringify(o)}\n`)
+      writeFileSync(p, typeof o === 'string' ? o : `noise\n${JSON.stringify({ type: 'result', ...o })}\n`)
       return wakeFailure({ exitCode, wakeLog: p, ...extra })
     }
     expect(run({ is_error: false, result: 'Report sent; the usage limit reached case is tested.' }, 0)).toBeNull()
@@ -238,6 +238,9 @@ describe('a wake that breaks', () => {
     expect(run('Invalid API key · Please run /login', 1)).toMatch(/sign-in expired/)
     expect(run({ is_error: true, result: 'boom' }, 0)).toBe('claude exited with code 0')
     expect(run('', 1, { timedOut: true })).toMatch(/time limit/)
+    // a transcript that only quotes such words, cut off without a result, is no sign-in or limit problem
+    const quoted = JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', content: 'usage limit reached, run /login, "result"' }] } })
+    expect(run(`${quoted}\n`, 1)).toBe('claude exited with code 1')
   })
 
   it('a CLI that lost a flag is never launched: failure recorded and pushed', async () => {
@@ -245,7 +248,7 @@ describe('a wake that breaks', () => {
     const d = await h.tick(createWakeState(), 0, { preflight: async () => 'claude 9.0 no longer has --session-id' })
     expect([d.action, h.spawned]).toEqual(['failed', 0])
     expect(h.pushes[0]).toMatch(/no longer has --session-id/)
-    const help = '-p, --print\n --session-id <uuid>\n --output-format <f>\n --permission-mode <m>\n --allowedTools, --allowed-tools\n --disallowedTools\n --add-dir <d>'
+    const help = '-p, --print\n --session-id <uuid>\n --output-format <f>\n --verbose\n --permission-mode <m>\n --allowedTools, --allowed-tools\n --disallowedTools\n --add-dir <d>'
     expect(missingFlags(help, 'full')).toEqual([])
     expect(missingFlags(help.replace('--add-dir', '--add-directory'), 'full')).toEqual(['--add-dir'])
   })

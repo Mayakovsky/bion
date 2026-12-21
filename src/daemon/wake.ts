@@ -1,16 +1,16 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { promisify } from 'node:util'
 import { isAsleep, readState, setState, type AgentStateFile } from '../core/agentState.js'
 import { recordEvent } from '../core/events.js'
 import { deskFor } from '../core/hookPackets.js'
+import { headerLine, lastResult, plainText, wakeLogDir } from '../core/wakeLog.js'
 import { isHeld, liveWakeRun, patchWakeRecord, readWakeRecord, type WakeProfile, type WakeRun } from '../core/wakeRecord.js'
 import { env as bionEnv } from '../env.js'
 import { listBox } from '../mailbox/mailbox.js'
 import { pushForces } from '../notify/push.js'
-import { repoPath } from '../paths.js'
 import type { Executor } from '../db/pool.js'
 
 const execFileAsync = promisify(execFile)
@@ -24,6 +24,7 @@ const execFileAsync = promisify(execFile)
 //
 // Comms autonomy (Forces, 21 Dec 2026):
 //   - kov, kov2 and kov3 have the `full` profile: a wake is a whole working round (fresh session, dev toolset, hours). Any other agent is `narrow`.
+//   - Every full wake streams its transcript to .bion/wake (wakeLog.ts); `bion watch <agent>` shows it live.
 //   - A wake that ends with the same work pending is not repeated: the work is held until something else arrives (wakeRecord.ts).
 //   - A wake that breaks is retried after 15 min, 1 h, then every 3 h. FAULT, cap and failure also push to Forces's phone.
 
@@ -69,7 +70,7 @@ export function fullWakePrompt(agent: string): string {
     `Then run \`bion mail poll --as ${agent}\`, carry out each directive, and also any open task of yours that an earlier session left unfinished and nothing puts on hold. ` +
     `Many old tasks were finished but never closed: look for the report before you take one up, and do not restart one untouched for over 3 days; name it to your desk instead. ` +
     `If you need an answer or a person, send \`bion mail send --from ${agent} --to ${deskFor(agent)} --intent question\` (or blocked) and stop. ` +
-    `Report as your rules say, then close each finished task with \`--intent done --field task=<task id>\`. The typed notify cannot work from here; the phone push covers it, so do not retry it. ` +
+    `Report as your rules say, then close each finished task with \`--intent done --field task=<task id>\`. If the typed notify fails, the phone push covers it: do not retry it. ` +
     `Never restart the BionDaemon task (this session runs inside it) and never start another claude process. Poll once more before you finish.`
   )
 }
@@ -84,7 +85,7 @@ export interface WakeOptions {
   mailRoot?: string
   exec?: Executor
   /** Starts the wake; tests replace it. Default: the claude CLI (see wakeCommand). */
-  spawnWake?: (agent: string, st: AgentStateFile, profile: WakeProfile) => WakeChild
+  spawnWake?: (agent: string, st: AgentStateFile, profile: WakeProfile, task: string | null) => WakeChild
   /** Sends a packet as `agent` to its Desktop; tests replace it. Default: the mail CLI's sendMail. */
   sendPacket?: (agent: string, intent: string, note: string, fields: Record<string, string>) => Promise<void>
   /** Kill a wake that runs longer than this. Default 45 minutes. */
@@ -142,7 +143,7 @@ export function fullWakeCommand(agent: string, sessionId: string, env: NodeJS.Pr
   return {
     cmd: env.BION_CLAUDE_BIN?.trim() || 'claude',
     args: [
-      '-p', fullWakePrompt(agent), '--session-id', sessionId, '--output-format', 'json', '--permission-mode', 'acceptEdits',
+      '-p', fullWakePrompt(agent), '--session-id', sessionId, '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits',
       '--add-dir', ...spec.dirs.map((d) => join(devRoot, d)),
       '--allowedTools', ...FULL_ALLOWED_TOOLS, '--disallowedTools', ...FULL_DENIED_TOOLS,
     ],
@@ -159,18 +160,19 @@ export function wakeEnv(agent: string, env: NodeJS.ProcessEnv = process.env, pro
   return out
 }
 
-function defaultSpawn(agent: string, st: AgentStateFile, profile: WakeProfile): WakeChild {
+function defaultSpawn(agent: string, st: AgentStateFile, profile: WakeProfile, task: string | null): WakeChild {
   if (profile === 'narrow') {
     const w = wakeCommand(st, process.env, agent)
     return spawn(w.cmd, w.args, { cwd: w.cwd, env: wakeEnv(agent), stdio: 'ignore', windowsHide: true }) // no shell: the tool patterns hold ( ) and *, which cmd.exe would mangle
   }
   const id = randomUUID()
   const w = fullWakeCommand(agent, id)
-  const dir = repoPath('.bion', 'daemon', 'wakes')
+  const dir = wakeLogDir()
   mkdirSync(dir, { recursive: true })
   const log = join(dir, `${agent}-${new Date().toISOString().replace(/[:.]/g, '-')}.log`)
   const fd = openSync(log, 'a')
   try {
+    writeSync(fd, headerLine(agent, task, new Date().toISOString()))
     return Object.assign(spawn(w.cmd, w.args, { cwd: w.cwd, env: wakeEnv(agent, process.env, 'full'), stdio: ['ignore', fd, fd], windowsHide: true }), { wakeSession: id, wakeLog: log })
   } finally {
     closeSync(fd) // the child has its own handle
@@ -179,7 +181,7 @@ function defaultSpawn(agent: string, st: AgentStateFile, profile: WakeProfile): 
 
 const NEEDED_FLAGS: Record<WakeProfile, string[]> = {
   narrow: ['--print', '--resume', '--permission-mode', '--allowedTools'],
-  full: ['--print', '--session-id', '--output-format', '--permission-mode', '--allowedTools', '--disallowedTools', '--add-dir'],
+  full: ['--print', '--session-id', '--output-format', '--verbose', '--permission-mode', '--allowedTools', '--disallowedTools', '--add-dir'],
 }
 /** The flags of `profile` that a `claude --help` text no longer lists. */
 export function missingFlags(help: string, profile: WakeProfile): string[] {
@@ -202,30 +204,22 @@ async function defaultPreflight(profile: WakeProfile): Promise<string | null> {
   }
 }
 
-/** Why a finished wake failed, or null when it ran to its end. A full wake's log ends in the CLI's one JSON result. */
+/** Why a finished wake failed, or null when it ran to its end. A full wake's log ends in the CLI's `result` line. */
 export function wakeFailure(child: WakeChild): string | null {
   if (child.timedOut) return 'ran past its time limit and was stopped'
-  let result: { is_error?: boolean; result?: unknown } | null = null
   let text = ''
-  if (child.wakeLog) {
-    try {
-      text = readFileSync(child.wakeLog, 'utf8')
-      const line = text.split(/\r?\n/).filter((l) => l.startsWith('{')).at(-1)
-      if (line) result = JSON.parse(line)
-    } catch {
-      /* no readable result: judged by the exit code */
-    }
-  }
+  if (child.wakeLog) { try { text = readFileSync(child.wakeLog, 'utf8') } catch { /* unreadable: judged by the exit code */ } }
+  const result = lastResult(text)
   const signal = (child as { signalCode?: string | null }).signalCode
   if (!signal && child.exitCode === 0 && !result?.is_error) return null
-  const said = typeof result?.result === 'string' ? result.result : text
+  const said = typeof result?.result === 'string' ? result.result : plainText(text)
   if (/usage limit|rate limit|limit reached|hit your .*limit/i.test(said)) return 'usage limit reached'
   if (/\/login|log ?in again|oauth|authenticat|invalid api key|\b401\b/i.test(said)) return 'Claude sign-in expired: run claude and /login'
   return signal ? `killed (${signal})` : `claude exited with code ${child.exitCode}`
 }
 
 function hasResult(log: string): boolean {
-  try { return readFileSync(log, 'utf8').split(/\r?\n/).some((l) => l.startsWith('{') && l.includes('"result"')) } catch { return false }
+  try { return !!lastResult(readFileSync(log, 'utf8')) } catch { return false }
 }
 
 const finished = (c: WakeChild): boolean => c.exitCode !== null || !!(c as { signalCode?: string | null }).signalCode // a killed child has a signal and no exit code
@@ -412,7 +406,7 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
       continue
     }
     if (isAsleep(agent, opts.stateRoot)) { skip('sleep flag'); continue } // set while the check above ran
-    const started: WakeChild = (opts.spawnWake ?? defaultSpawn)(agent, st, profile)
+    const started: WakeChild = (opts.spawnWake ?? defaultSpawn)(agent, st, profile, task)
     const maxRunMs = profile === 'full' ? opts.fullMaxRunMs ?? (Number(process.env.BION_WAKE_FULL_MAX_MIN) || 360) * 60_000 : opts.maxRunMs ?? 45 * 60_000
     ws.running[agent] = started
     hist.push(now)

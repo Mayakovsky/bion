@@ -9,10 +9,10 @@
 R="${BION_REPO:-C:/Users/kidco/dev/bion/repo}"
 verb="${1:-status}"; [ $# -gt 0 ] && shift
 case "$verb" in
-  mail|state|gate|status|task|cost) f="$verb" ;;
+  mail|state|gate|status|task|cost|watch) f="$verb" ;;
   auto-report) f=autoReport ;;
   check-heartbeat) f=checkHeartbeat ;;
   hook) f=hook ;;
-  *) echo "bion: unknown verb '$verb' (mail state gate hook status task cost auto-report check-heartbeat)" >&2; exit 2 ;;
+  *) echo "bion: unknown verb '$verb' (mail state gate hook status task cost watch auto-report check-heartbeat)" >&2; exit 2 ;;
 esac
 exec node "$R/node_modules/tsx/dist/cli.mjs" "$R/src/cli/$f.ts" "$@"
