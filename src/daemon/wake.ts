@@ -153,10 +153,14 @@ export function fullWakeCommand(agent: string, sessionId: string, env: NodeJS.Pr
   }
 }
 
-/** The environment of a wake: the daemon's own, minus any Claude Code session it was started from (a wake is a standalone session), plus BION_AGENT. */
+/** The only BION_ settings a session gets from the daemon: where things are. Everything else (logins, phone topic, modes) stays behind (R9, 21 Dec 2026). */
+const SESSION_VARS = new Set(['BION_REPO', 'BION_DEV_ROOT', 'BION_STATE_DIR', 'BION_MAIL_ROOT', 'BION_WAKE_DIR', 'BION_LIVE_NOTIFY', 'BION_PGBIN'])
+/** The environment of a wake: what a window opened by hand would have, minus any Claude Code session the daemon was started from (a wake is a standalone session), plus BION_AGENT. */
 export function wakeEnv(agent: string, env: NodeJS.ProcessEnv = process.env, profile: WakeProfile = 'narrow'): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {}
-  for (const [k, v] of Object.entries(env)) if (!/^(BION_WAKE$|CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_(SESSION|CHILD|MESSAGING|SSE_PORT|ENTRYPOINT|EXECPATH))/.test(k)) out[k] = v
+  for (const [k, v] of Object.entries(env)) {
+    if (/^BION_/i.test(k) ? SESSION_VARS.has(k) : !/^(CLAUDECODE|CLAUDE_PID|CLAUDE_CODE_(SESSION|CHILD|MESSAGING|SSE_PORT|ENTRYPOINT|EXECPATH))/.test(k)) out[k] = v
+  }
   out.BION_AGENT = agent
   if (profile === 'full') out.BION_WAKE = 'full' // its hooks act for the agent (hookInput.isPrimarySession)
   return out

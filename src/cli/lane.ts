@@ -16,7 +16,7 @@ import { IMPLEMENTER_IDS, parseMailArgv, sendAndNotify, type SendArgs } from './
 //   ask <agent> --action "<command>" --why "<text>" [--in <folder>]   a round asks the window for one push, gh command or restart-daemon
 //   done|refuse <agent> <ask id> --result "<text>"   the window answers; the desk is mailed
 
-const USAGE = `usage: bion lane status [agent] | take <agent> | release <agent> | ask <agent> --action "<git push ...|gh ...|restart-daemon>" --why "<text>" [--in <folder>] | done <agent> <ask id> --result "<text>" | refuse <agent> <ask id> --result "<text>"`
+const USAGE = `usage: bion lane status [agent] | take <agent> | release <agent> | ask <agent> --action "<git push ...|gh ...|restart-daemon [-RotateLogins]>" --why "<text>" [--in <folder>] | done <agent> <ask id> --result "<text>" | refuse <agent> <ask id> --result "<text>"`
 
 export interface LaneDeps {
   root?: string

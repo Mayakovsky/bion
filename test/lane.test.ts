@@ -222,7 +222,7 @@ describe('the daemon', () => {
 
 describe('a request to the window', () => {
   it('takes one plain push, gh command or daemon restart; nothing that rewrites history or chains commands', () => {
-    for (const ok of ['git push', 'git push origin main', 'gh run watch 123 --exit-status', 'restart-daemon']) expect(badAction(ok)).toBeNull()
+    for (const ok of ['git push', 'git push origin main', 'gh run watch 123 --exit-status', 'restart-daemon', 'restart-daemon -RotateLogins']) expect(badAction(ok)).toBeNull()
     for (const bad of ['git push --force origin main', 'git push -f', 'git push origin +main', 'git push origin :main', 'git push --delete origin x', 'git push --no-verify', 'git push && rm x', 'gh pr list | sh', 'gh $(x)', 'rm -rf x', 'git pushx', 'git push\nrm x']) {
       expect(badAction(bad), bad).not.toBeNull()
     }

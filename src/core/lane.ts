@@ -187,10 +187,11 @@ export function adoptWorkingWindow(agent: string, root?: string, now = Date.now(
 
 // ---------- what a round asks of the window ----------
 
+/** scripts/restart-daemon.ps1; with -RotateLogins it also makes new database passwords while the daemon is down. */
 export const RESTART_DAEMON = 'restart-daemon'
 /** Why `action` may not be asked for, or null. One plain command: a push that adds commits, `gh`, or the daemon restart. */
 export function badAction(action: string): string | null {
-  if (action === RESTART_DAEMON) return null
+  if (action === RESTART_DAEMON || action === `${RESTART_DAEMON} -RotateLogins`) return null
   if (!/^[\w ./:@=,#-]+$/.test(action)) return 'one plain command only: no quotes, pipes, redirects or chaining'
   if (/^gh \S/.test(action)) return null
   if (!/^git push( |$)/.test(action)) return `only a git push, a gh command or ${RESTART_DAEMON} can be asked for`

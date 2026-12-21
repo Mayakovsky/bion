@@ -52,8 +52,9 @@ design.
 
 ## Design
 
-- **State store** — a dedicated, isolated local Postgres. Two roles: `bion_owner` (schema/
-  migration lane) and `bion_rw` (least-privilege runtime), plus a narrow, read-only
+- **State store** — a dedicated, isolated local Postgres. Three logins: `bion_owner` (schema/
+  migration lane), `bion_rw` (the daemon) and `bion_session` (the CLI, hooks and mail servers, so every agent
+  session: mail, state and tasks only), plus a narrow, read-only
   `bion_desktop_ro` role for the desktop agent's own MCP connector. Append-only tables (`messages`,
   `events`, `message_consumptions`) have `UPDATE`/`DELETE` revoked from the runtime role —
   append-only is *enforced*, not asserted.
@@ -99,13 +100,17 @@ Requires Node ≥ 20, pnpm, and a local PostgreSQL 16 install (client + server b
 
 ```bash
 pnpm install
-pnpm db:provision   # initdb an isolated cluster on 127.0.0.1:5433, create db + roles, write .env.local
-pnpm migrate        # apply migrations (owner lane)
+pnpm db:provision   # initdb an isolated cluster on 127.0.0.1:5433, create db + logins, migrate, write the env files
+bash scripts/provision-test-db.sh   # the test database
 pnpm test           # vitest run
 ```
 
 `pnpm db:start` / `pnpm db:stop` control the cluster. The cluster's data dir lives outside the
-repo (`~/.bion-pg`). `.env.local`/`.env.test` hold local-dev credentials and are gitignored.
+repo (`~/.bion-pg`). The env files are gitignored: `.env.local` is the daemon's (login, phone topic, modes), `.env.session`
+the CLI's, `.env.owner` the migration lane's. The daemon passes none of its `BION_` settings to a session it starts, only paths.
+`scripts/logins.sh` is the one writer of the logins; `scripts/restart-daemon.ps1 -RotateLogins` gives all three new passwords in one
+restart, after which the Claude desktop app must be reopened (its mail servers read their login once, at start).
+A phone push from a session is queued and the daemon sends it on its next tick.
 
 Day-to-day CLIs (`tsx src/cli/*.ts`, wired as `pnpm` scripts): `status`, `task`, `mail`, `state`,
 `gate`, `cost`, `auto-report`, `check-heartbeat`. `scripts/install-bion-cli.sh` puts a `bion`

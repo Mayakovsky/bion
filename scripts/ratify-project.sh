@@ -18,9 +18,9 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECT_ID="${1:-}"
 [ -n "$PROJECT_ID" ] || { echo "usage: ratify-project.sh <project-id>" >&2; exit 2; }
 
-# load BION_MIGRATE_URL from env or .env.local
-if [ -z "${BION_MIGRATE_URL:-}" ] && [ -f "$REPO_ROOT/.env.local" ]; then
-  BION_MIGRATE_URL="$(grep -E '^BION_MIGRATE_URL=' "$REPO_ROOT/.env.local" | cut -d= -f2-)"
+# load BION_MIGRATE_URL from env or .env.owner (.env.local before logins.sh has run)
+if [ -z "${BION_MIGRATE_URL:-}" ]; then
+  BION_MIGRATE_URL="$(cat "$REPO_ROOT/.env.owner" "$REPO_ROOT/.env.local" 2>/dev/null | grep -m1 -E '^BION_MIGRATE_URL=' | cut -d= -f2- || true)"
 fi
 [ -n "${BION_MIGRATE_URL:-}" ] || { echo "BION_MIGRATE_URL not set" >&2; exit 2; }
 

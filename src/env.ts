@@ -1,13 +1,20 @@
-import { config } from 'dotenv'
-import { dirname } from 'node:path'
+import { config, parse } from 'dotenv'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { repoPath, repoRoot } from './paths.js'
 
-/** Absolute path to .env.local, resolved relative to the repo root (NOT process.cwd()). */
-export function resolveEnvPath(): string {
-  return repoPath('.env.local')
+// Three logins, three files at the repo root (scripts/logins.sh writes them; R9, 21 Dec 2026):
+//   .env.session  bion_session: every CLI verb, hook and mail server. What an agent session can reach.
+//   .env.local    bion_rw, the phone topic and the modes: the daemon and the heartbeat check only (daemonEnv.ts).
+//   .env.owner    bion_owner: migrations and the ratify scripts only; never put in any process's environment.
+
+/** Absolute path of the env file, relative to the repo root (NOT process.cwd()). Before logins.sh has run there is only .env.local. */
+export function resolveEnvPath(root = repoPath()): string {
+  const session = join(root, '.env.session')
+  return existsSync(session) ? session : join(root, '.env.local')
 }
 
-// Load .env.local module-relative so it loads identically from any cwd.
+// Loaded module-relative so it loads identically from any cwd.
 // Real env vars, if already set, take precedence (dotenv does not override by default).
 config({ path: resolveEnvPath() })
 
@@ -38,13 +45,18 @@ export function parseDbUrl(url: string): ParsedDbUrl {
 }
 
 export const env = {
-  /** Runtime (least-privilege) connection — bion_rw. */
+  /** Runtime connection: bion_rw in the daemon, bion_session everywhere else. */
   get databaseUrl(): string {
     return required('BION_DATABASE_URL')
   },
-  /** Migration/owner connection — bion_owner. Optional at runtime; required for `pnpm migrate`. */
+  /** True on the session login: no phone topic here, so a push is queued for the daemon to send. */
+  get onSessionLogin(): boolean {
+    return !!process.env.BION_DATABASE_URL && parseDbUrl(process.env.BION_DATABASE_URL).user === 'bion_session'
+  },
+  /** Migration/owner connection — bion_owner. Read from its file when asked for, so it never sits in process.env. */
   get migrateUrl(): string {
-    return required('BION_MIGRATE_URL')
+    const file = repoPath('.env.owner')
+    return process.env.BION_MIGRATE_URL || (existsSync(file) && parse(readFileSync(file)).BION_MIGRATE_URL) || required('BION_MIGRATE_URL')
   },
   ntfyUrl: process.env.BION_NTFY_URL ?? '',
   ntfyToken: process.env.BION_NTFY_TOKEN ?? '',

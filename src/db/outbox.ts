@@ -3,6 +3,7 @@ import { basename, dirname, join } from 'node:path'
 import { pool, query, withTransaction, type Executor } from './pool.js'
 import { isConsumed } from '../core/consumption.js'
 import { publishBodyToPath } from '../mailbox/mailbox.js'
+import { env } from '../env.js'
 import { notifyForces, type NotifyFn, type NotifyInput, type NotifyResult } from '../notify/ntfy.js'
 
 // Transactional outbox. Callers write a state row AND an outbox entry in ONE
@@ -95,6 +96,8 @@ async function ensurePublished(payload: PublishPayload): Promise<'published' | '
  * Drain pending entries. publish is claimed straight to 'done' then materialized (idempotent). notify
  * is claimed to 'sending', SENT, then marked 'done' — so a crash between the send and the mark leaves
  * the row 'sending' for the reconciler to re-send (at-least-once). A failure reverts to 'pending'.
+ * On the session login a notify stays 'pending': the phone topic is the daemon's, and its next tick sends it. (Without this the
+ * unset topic would read as a dry run and the push would be marked done, unsent.)
  */
 export async function drainOutbox(deps: DrainDeps = {}): Promise<DrainResult> {
   const notify = deps.notify ?? ((i: NotifyInput) => notifyForces(i))
@@ -114,6 +117,7 @@ export async function drainOutbox(deps: DrainDeps = {}): Promise<DrainResult> {
         throw err
       }
     } else {
+      if (!deps.notify && env.onSessionLogin) continue
       if (!(await claimSending(e.id))) continue
       try {
         const result = await notify(e.payload as NotifyPayload)

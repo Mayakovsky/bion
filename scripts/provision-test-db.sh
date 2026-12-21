@@ -28,24 +28,8 @@ fi
 psql_super -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='bion_test'" | grep -q 1 \
   || PGPASSWORD="$(cat "$SECRETS_DIR/.superpw")" "$PGBIN/createdb" -h 127.0.0.1 -p "$PGPORT" -U bion_super -w -O bion_super bion_test
 
-# 2) db-scoped grants + ownership — same shape as provision-db.sh step 5, targeting bion_test
-psql_super -d bion_test -q <<'SQL'
-REVOKE ALL ON DATABASE bion_test FROM PUBLIC;
-GRANT CONNECT ON DATABASE bion_test TO bion_owner, bion_rw;
-ALTER SCHEMA public OWNER TO bion_owner;
-REVOKE CREATE ON SCHEMA public FROM bion_rw;
-GRANT USAGE ON SCHEMA public TO bion_rw;
-SQL
+# 2) grants and .env.test: logins.sh covers bion_test once it exists
+bash "$SCRIPT_DIR/logins.sh"
 
-# 3) write repo-root .env.test (gitignored) — same roles/passwords as .env.local, different database
-OWNERPW="$(cat "$SECRETS_DIR/.ownerpw")"; RWPW="$(cat "$SECRETS_DIR/.rwpw")"
-cat > "$REPO_ROOT/.env.test" <<EOF
-# Bion test env — GITIGNORED. Same cluster/roles as .env.local, isolated database.
-BION_DATABASE_URL=postgresql://bion_rw:${RWPW}@127.0.0.1:${PGPORT}/bion_test
-BION_MIGRATE_URL=postgresql://bion_owner:${OWNERPW}@127.0.0.1:${PGPORT}/bion_test
-BION_NTFY_URL=
-BION_NTFY_TOKEN=
-EOF
-
-echo "[provision-test-db] done. cluster 127.0.0.1:$PGPORT, db bion_test, roles bion_owner/bion_rw. .env.test written."
+echo "[provision-test-db] done. cluster 127.0.0.1:$PGPORT, db bion_test."
 echo "[provision-test-db] next: pnpm test (globalSetup migrates bion_test automatically)"
