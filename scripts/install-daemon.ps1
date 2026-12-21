@@ -30,6 +30,13 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 try {
   Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
   Write-Output "[install-daemon] registered scheduled task '$taskName' (AtLogOn, user=$env:USERNAME)"
+  # BionRestart: no trigger; the daemon runs it for a restart Desktop granted (src/daemon/restart.ts). A task, so that stopping the daemon
+  # does not stop it. Left alone when present: this script also runs inside it. Remove: Unregister-ScheduledTask BionRestart
+  if (-not (Get-ScheduledTask BionRestart -ErrorAction SilentlyContinue)) {
+    $restart = "& '$(Join-Path $PSScriptRoot 'restart-daemon.ps1')' *> '$(Join-Path $repo '.bion\daemon\restart.log')'"
+    $again = New-ScheduledTaskAction -Execute conhost.exe -Argument "`"$psExe`" -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command `"$restart`"" -WorkingDirectory $repo
+    Register-ScheduledTask -TaskName BionRestart -Action $again -Principal $principal -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) -Force | Out-Null
+  }
   Write-Output "[install-daemon] start now with:  schtasks /run /tn $taskName"
 } catch {
   Write-Output "[install-daemon] HALT: could not register the task without elevation: $($_.Exception.Message)"

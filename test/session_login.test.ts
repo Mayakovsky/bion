@@ -15,7 +15,7 @@ import { drainOutbox } from '../src/db/outbox.js'
 import { closePool, pool, query } from '../src/db/pool.js'
 import { env } from '../src/env.js'
 import { pushForces } from '../src/notify/push.js'
-import { ratifyAsForces } from './helpers.js'
+import { deleteTasksAsForces, ratifyAsForces } from './helpers.js'
 
 // R9 (21 Dec 2026): agent sessions run on bion_session, which can do what the CLI does and nothing else, and get no setting of the daemon's.
 
@@ -66,6 +66,7 @@ describe('bion_session', () => {
     await ratifyAsForces(id)
     expect((await bindBranch(id, 'b'))!.branch).toBe('b')
     expect((await listTasks({ status: 'backlog' })).some((t) => t.id === id)).toBe(true)
+    await deleteTasksAsForces([id]) // a ratified backlog task left behind is work for the auto-mode tests
   })
 
   it('queues a phone push and never marks it sent; the daemon sends it', async () => {

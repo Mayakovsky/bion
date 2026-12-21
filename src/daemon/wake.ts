@@ -72,6 +72,7 @@ export function fullWakePrompt(agent: string): string {
     `Many old tasks were finished but never closed: look for the report before you take one up, and do not restart one untouched for over 3 days; name it to your desk instead. ` +
     `If you need an answer or a person, send \`bion mail send --from ${agent} --to ${deskFor(agent)} --intent question\` (or blocked) and stop. ` +
     `You may not push or use gh; when a directive approves one, ask the window for it: \`bion lane ask ${agent} --action "git push origin main" --in <repo> --why "<who approved it, and why>"\` (a gh command and restart-daemon work the same way), say so in your report, and go on. ` +
+    `Only when a mail from your desk carries the field restart-grant=yes, a daemon restart needs no window: run \`bion lane restart ${agent} --grant <mail id>\` after your report; the daemon restarts itself once this round has ended. ` +
     `Report as your rules say, then close each finished task with \`--intent done --field task=<task id>\`. If the typed notify fails, the phone push covers it: do not retry it. ` +
     `Never restart the BionDaemon task (this session runs inside it) and never start another claude process. Poll once more before you finish.`
   )
@@ -102,6 +103,8 @@ export interface WakeOptions {
   preflight?: (profile: WakeProfile) => Promise<string | null>
   /** Phone push; tests replace it. Default: pushForces. */
   push?: (title: string, message: string, dedupKey: string) => Promise<void>
+  /** Start nothing new: a daemon restart is waiting (restart.ts). Running wakes are still followed to their end. */
+  hold?: boolean
   /** FAULT threshold (rule C): idle this long with work pending. Default 5 minutes. */
   faultMs?: number
   /** Sends the FAULT live-notify line; tests replace it. Default: scripts/live-notify.ps1 in the background. */
@@ -241,7 +244,7 @@ function killTree(child: WakeChild): void {
 
 const RETRY_MS = [15 * 60_000, 60 * 60_000, 3 * 60 * 60_000]
 
-async function defaultSend(agent: string, intent: string, note: string, fields: Record<string, string>): Promise<void> {
+export async function defaultSend(agent: string, intent: string, note: string, fields: Record<string, string>): Promise<void> {
   const { sendMail } = await import('../cli/mail.js')
   // daemon packets never live-notify (Desk 11 Dec spec, rule A); the FAULT line below is the daemon's only notify
   await sendMail({ from: agent, to: deskFor(agent), intent, refs: [], fields: { ...fields, 'sent-by': `${agent}/daemon`, at: new Date().toISOString() }, note }) // `at`: an identical packet would be dropped as a duplicate
@@ -395,6 +398,7 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
     if (!(quiet > quietMs)) { skip(`quiet ${Math.round(quiet / 1000)} s`); continue }
     if (!ids.length && !task) { skip('nothing pending'); continue }
     if (held) { skip(`held: ${rec.hold!.why}`); continue }
+    if (opts.hold) { skip('a daemon restart is waiting'); continue }
     if (backoff) { skip(`failed ${rec.fail!.count}x, next try ${rec.fail!.until}`); continue }
     if (profile === 'full' && atPermissionPrompt(st)) { skip('interactive session at a permission question'); continue }
     if (lane) { skip(`${tag(agent, lane)} holds the lane`); continue }

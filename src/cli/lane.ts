@@ -7,16 +7,18 @@ import { deskFor } from '../core/hookPackets.js'
 import { addAsk, callerFromEnv, claimLane, closeAsk, laneHolder, latestStep, openAsk, openAsks, readAsks, releaseLane, tag, type Caller } from '../core/lane.js'
 import { liveWakeRun, patchWakeRecord, pidAlive } from '../core/wakeRecord.js'
 import { closePool, pool, type Executor } from '../db/pool.js'
-import { IMPLEMENTER_IDS, parseMailArgv, sendAndNotify, type SendArgs } from './mail.js'
+import { requestRestart } from '../daemon/restart.js'
+import { IMPLEMENTER_IDS, requireLane, parseMailArgv, sendAndNotify, type SendArgs } from './mail.js'
 
 // `bion lane`: who holds an agent's lane, and the two ways across it (ruling ef03b037, 21 Dec 2026).
 //   status [agent]                                   the holder, its latest step, open requests
 //   take <agent>                                     stop the daemon's round and give the lane to this window (Forces's word)
 //   release <agent>                                  end a takeover
 //   ask <agent> --action "<command>" --why "<text>" [--in <folder>]   a round asks the window for one push, gh command or restart-daemon
+//   restart <agent> --grant <mail id>                a daemon restart the desk granted (field restart-grant=yes): the daemon does it when no round runs
 //   done|refuse <agent> <ask id> --result "<text>"   the window answers; the desk is mailed
 
-const USAGE = `usage: bion lane status [agent] | take <agent> | release <agent> | ask <agent> --action "<git push ...|gh ...|restart-daemon [-RotateLogins]>" --why "<text>" [--in <folder>] | done <agent> <ask id> --result "<text>" | refuse <agent> <ask id> --result "<text>"`
+const USAGE = `usage: bion lane status [agent] | take <agent> | release <agent> | ask <agent> --action "<git push ...|gh ...|restart-daemon [-RotateLogins]>" --why "<text>" [--in <folder>] | restart <agent> --grant <mail id> | done <agent> <ask id> --result "<text>" | refuse <agent> <ask id> --result "<text>"`
 
 export interface LaneDeps {
   root?: string
@@ -112,6 +114,11 @@ async function main(): Promise<void> {
     if (!flags.action || !flags.why) throw new Error(USAGE)
     const a = addAsk(known(agent), { action: flags.action, cwd: flags.in ?? null, why: flags.why, from: me ? tag(agent!, me) : `${agent}/shell` })
     console.log(`${a.id}: asked. ${agent}'s window shows it at its next prompt, for the user to say yes or no; the answer goes to ${deskFor(agent!)} by mail.`)
+  } else if (cmd === 'restart') {
+    if (!flags.grant) throw new Error(USAGE)
+    requireLane(known(agent), 'restart the daemon', undefined, me)
+    const r = await requestRestart(agent!, flags.grant, me ? tag(agent!, me) : `${agent}/shell`, pool())
+    console.log(`restart asked on mail ${r.grant.slice(0, 8)}: the daemon starts no new round, waits for the running ones to end, then restarts and mails ${deskFor(agent!)}.`)
   } else if ((cmd === 'done' || cmd === 'refuse') && id) console.log(await answerAsk(known(agent), id, cmd === 'done' ? 'done' : 'refused', flags.result ?? '', me))
   else throw new Error(USAGE)
 }
