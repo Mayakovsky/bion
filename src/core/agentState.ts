@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { repoPath } from '../paths.js'
 import { listBox } from '../mailbox/mailbox.js'
 import type { Executor } from '../db/pool.js'
+import { callerFromEnv, heldByOther, readSession, patchSession } from './lane.js'
 
 // Agent heartbeat (coordination overhaul §3A / §7.1). Claude Code hooks call `bion state <agent> <state>`
 // at fixed points; this writes .bion/state/<agent>.json (write-then-rename, so a reader never sees a
@@ -205,7 +206,9 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
  */
 export async function setState(agent: string, state: AgentStateName, opts: SetStateOptions = {}): Promise<SetStateResult> {
   const nowIso = (opts.now ?? new Date()).toISOString()
-  const prev = readState(agent, opts.stateRoot)
+  // another session of the agent holds its lane: this one's state is its own business, and the agent's file stays the holder's
+  const other = opts.session ? heldByOther(agent, opts.session, opts.stateRoot, (opts.now ?? new Date()).getTime()) : null
+  const prev = other ? readSession(agent, opts.session!, opts.stateRoot) : readState(agent, opts.stateRoot)
   const base = prev ?? blankState(agent, nowIso)
   const sessionChanged = !!opts.session && opts.session !== base.session_id
   const stateChanged = !prev || prev.state !== state
@@ -231,7 +234,7 @@ export async function setState(agent: string, state: AgentStateName, opts: SetSt
   let evented = false
   let dbError: string | undefined
 
-  if (opts.exec) {
+  if (opts.exec && !other) {
     const exec = opts.exec
     try {
       await withTimeout(
@@ -280,8 +283,15 @@ export async function setState(agent: string, state: AgentStateName, opts: SetSt
     }
   }
 
-  writeStateFile(next, opts.stateRoot)
+  if (opts.session) patchSession(agent, opts.session, { ...next, ...sessionFacts(opts.session) }, opts.stateRoot)
+  if (!other) writeStateFile(next, opts.stateRoot)
   return { state: next, changed: stateChanged, evented, dbError }
+}
+
+/** What the session's own hook knows of it: a window or a round, and its process. */
+function sessionFacts(session: string): { kind?: 'window' | 'round'; pid?: number | null } {
+  const me = callerFromEnv(process.env, session)
+  return me ? { kind: me.kind, pid: me.pid } : {}
 }
 
 function logOnce(agent: string, line: string, root?: string): void {

@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { acquireLock, pool, query, readState } from '../src/index.js'
 import { clearSleepFlag, patchState, setSleepFlag } from '../src/core/agentState.js'
-import { isHeld, liveWakeRun, patchWakeRecord, readWakeRecord, wakeLaneNotice } from '../src/core/wakeRecord.js'
+import { isHeld, liveWakeRun, patchWakeRecord, readWakeRecord } from '../src/core/wakeRecord.js'
+import { laneNews } from '../src/core/lane.js'
 import { isPrimarySession } from '../src/cli/hookInput.js'
 import {
   createWakeState, FULL_WAKE_AGENTS, fullWakeCommand, fullWakePrompt, missingFlags, wakeEnv, wakeFailure, wakeProfile, wakeTick,
@@ -260,11 +261,11 @@ describe('one lane, one session', () => {
     const root = tmp('bion-st-')
     const run = { pid: process.pid, startedAt: new Date().toISOString(), maxRunMs: 60 * MIN, profile: 'full' as const, sessionId: 's', log: null, ids: [], task: null }
     patchWakeRecord('kov3', { run }, root)
-    expect(wakeLaneNotice('kov3', root)).toMatch(new RegExp(`pid ${process.pid}.*Do not edit.*taskkill`))
+    expect(laneNews('kov3', 'mine', { root })?.context).toMatch(/kov3\/round s has held the lane.*do not edit.*bion lane take kov3/)
     expect(liveWakeRun('kov3', root, Date.now(), () => false)).toBeNull()
     expect(liveWakeRun('kov3', root, Date.now() + 71 * MIN)).toBeNull()
     patchWakeRecord('kov3', { run: { ...run, profile: 'narrow' } }, root)
-    expect(wakeLaneNotice('kov3', root)).toBeNull()
+    expect(laneNews('kov3', 'mine', { root })).toBeNull()
   })
 
   it('the Stop gate does not order an interactive session to poll while a full wake holds the lane; it does once the wake is over', async () => {

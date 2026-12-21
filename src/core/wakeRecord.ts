@@ -70,7 +70,7 @@ export function patchWakeRecord(agent: string, patch: Partial<WakeRecord>, root?
   return next
 }
 
-function pidAlive(pid: number): boolean {
+export function pidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
@@ -91,14 +91,4 @@ export function liveWakeRun(agent: string, root?: string, now = Date.now(), aliv
 /** True when everything pending now was already pending when the hold was set. New mail, or another task, ends it. */
 export function isHeld(hold: WakeHold | undefined, ids: string[], task: string | null): boolean {
   return !!hold && ids.every((id) => hold.ids.includes(id)) && (!task || task === hold.task)
-}
-
-/** What an interactive session is told while a full wake holds its lane (Part E rule: the interactive session yields; the person decides). */
-export function wakeLaneNotice(agent: string, root?: string): string | null {
-  const run = liveWakeRun(agent, root)
-  if (!run || run.profile !== 'full') return null
-  return (
-    `Bion: a daemon-launched ${agent} session (pid ${run.pid}, since ${run.startedAt}) is working this lane now and holds it. ` +
-    `Do not edit its repos, poll its mail or send as ${agent}. Tell the user; they choose: wait for it, or stop it with: taskkill /PID ${run.pid} /T /F`
-  )
 }

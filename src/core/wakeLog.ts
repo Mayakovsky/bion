@@ -6,7 +6,7 @@ import { repoPath } from '../paths.js'
 // CLI's stream-json output prints them, after one header line of ours. The daemon judges a finished wake by its last `result`
 // line; the consoles (cli/watch.ts) only read it, so closing one never touches a round.
 
-export const wakeLogDir = (): string => repoPath('.bion', 'wake')
+export const wakeLogDir = (): string => process.env.BION_WAKE_DIR ?? repoPath('.bion', 'wake')
 
 export interface WakeLogLine {
   type?: string

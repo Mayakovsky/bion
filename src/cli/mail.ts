@@ -14,6 +14,7 @@ import { waitForMail } from '../core/gate.js'
 import { pool } from '../db/pool.js'
 import { basename } from 'node:path'
 import { patchWakeRecord } from '../core/wakeRecord.js'
+import { callerFromEnv, claimLane, tag, type Caller } from '../core/lane.js'
 import { pushForces } from '../notify/push.js'
 
 // `bion mail send` / `bion mail poll` — CLI over the mailbox that already exists
@@ -264,13 +265,13 @@ export function liveNotifyLine(args: SendArgs, id: string): string | null {
   if ((DESKTOP_IDS as readonly string[]).includes(args.from)) return null
   if (!NOTIFY_INTENTS.has(args.intent)) return null
   const what = (args.note ?? args.summary ?? args.intent).replace(/[\r\n"]+/g, ' ').trim()
-  return `[${args.from}] mail ${id.slice(0, 8)} (${args.intent}): ${what}`
+  return `[${args.fields['sent-by'] ?? args.from}] mail ${id.slice(0, 8)} (${args.intent}): ${what}`
 }
 
 /** The phone push when the typed notify failed. In a daemon-launched round it always fails, so there the push is the normal
  *  signal and says so; the `done` that only closes the task after the report adds nothing and is not pushed. */
-export function undeliveredPush(args: Pick<SendArgs, 'from' | 'to' | 'intent'>, id: string, env: NodeJS.ProcessEnv = process.env): { title: string; message: string; priority: number; tags: string[] } | null {
-  const what = `Mail ${id.slice(0, 8)} (${args.intent}) from ${args.from} is in the ${args.to} box`
+export function undeliveredPush(args: Pick<SendArgs, 'from' | 'to' | 'intent'> & { fields?: Record<string, string> }, id: string, env: NodeJS.ProcessEnv = process.env): { title: string; message: string; priority: number; tags: string[] } | null {
+  const what = `Mail ${id.slice(0, 8)} (${args.intent}) from ${args.fields?.['sent-by'] ?? args.from} is in the ${args.to} box`
   if (env.BION_WAKE !== 'full') return { title: `Bion: ${args.to} was not told`, message: `${what}; the typed notify failed.`, priority: 4, tags: ['bion', 'warning'] }
   if (args.intent === 'done') return null
   return { title: `Bion: ${args.from} sent a ${args.intent}`, message: `${what}, from a session the daemon launched.`, priority: 4, tags: ['bion'] }
@@ -281,32 +282,56 @@ function liveNotifyFor(args: SendArgs, id: string) {
   return line ? runLiveNotify(line) : null
 }
 
-async function main(): Promise<void> {
-  const [cmd, ...rest] = process.argv.slice(2)
-  if (cmd === 'send') {
-    const result = await sendMail(parseSendArgs(rest))
-    console.log(`message id: ${result.message.id}`)
-    console.log(`path: ${result.path}`)
-    if (result.task) console.log(`task: ${result.task.id} (${result.task.status})`)
-    for (const t of result.closed ?? []) console.log(`task ${t.id} -> ${t.status}`)
-    if (result.warning) console.log(`WARNING: ${result.warning}`)
-    if (result.deduped) console.log('(deduped: identical packet already existed)')
-    // Desk 11 Dec spec: every content mail (report, answer, question, blocked, need, ready, done) to a Desktop identity is
-    // followed at once by one live-notify (the only signal Desktop sees without polling). Part of the send; fails loudly.
-    if (!result.deduped) {
-      const args = parseSendArgs(rest)
-      const n = liveNotifyFor(args, result.message.id)
-      if (n) {
-        console.log(n.output)
-        if (!n.ok) {
-          console.error(`LIVE-NOTIFY FAILED for mail ${result.message.id}: the mail is in Desktop's box but Desktop was NOT told. Retry: bion mail notify --text "${n.text}"`)
-          process.exitCode = 3
-          // the second leg: ids only, never the note (the push leaves this machine)
-          const p = undeliveredPush(args, result.message.id)
-          if (p) await pushForces(p, `notify:mail-undelivered:${result.message.id}`)
-        }
+/** The lane lock: only the session that holds an implementer's lane may take its mail or send as it. A free lane is taken; a
+ *  person's own shell is never refused. `override` is Forces's word for one command. */
+export function requireLane(agent: string, doing: string, override?: string, me: Caller | null = callerFromEnv(), root?: string): void {
+  if (!me || !(IMPLEMENTER_IDS as readonly string[]).includes(agent)) return
+  const r = claimLane(agent, me, { root })
+  if (r.ok) return
+  if (override && override !== 'true') {
+    console.error(`lane override (${override}): ${tag(agent, r.holder)} still holds the lane`)
+    return
+  }
+  throw new Error(
+    `refused: ${tag(agent, r.holder)} holds ${agent}'s lane since ${r.holder.since}, so ${tag(agent, me)} may not ${doing}. ` +
+      `Tell the user. Only on their word: --override "<their reason>" for this one command, or bion lane take ${agent}`,
+  )
+}
+
+/** A send as the CLI makes it: the packet, then its live-notify, then the phone when that failed. */
+export async function sendAndNotify(args: SendArgs): Promise<void> {
+  const result = await sendMail(args)
+  console.log(`message id: ${result.message.id}`)
+  console.log(`path: ${result.path}`)
+  if (result.task) console.log(`task: ${result.task.id} (${result.task.status})`)
+  for (const t of result.closed ?? []) console.log(`task ${t.id} -> ${t.status}`)
+  if (result.warning) console.log(`WARNING: ${result.warning}`)
+  if (result.deduped) console.log('(deduped: identical packet already existed)')
+  // Desk 11 Dec spec: every content mail (report, answer, question, blocked, need, ready, done) to a Desktop identity is
+  // followed at once by one live-notify (the only signal Desktop sees without polling). Part of the send; fails loudly.
+  if (!result.deduped) {
+    const n = liveNotifyFor(args, result.message.id)
+    if (n) {
+      console.log(n.output)
+      if (!n.ok) {
+        console.error(`LIVE-NOTIFY FAILED for mail ${result.message.id}: the mail is in Desktop's box but Desktop was NOT told. Retry: bion mail notify --text "${n.text}"`)
+        process.exitCode = 3
+        // the second leg: ids only, never the note (the push leaves this machine)
+        const p = undeliveredPush(args, result.message.id)
+        if (p) await pushForces(p, `notify:mail-undelivered:${result.message.id}`)
       }
     }
+  }
+}
+
+async function main(): Promise<void> {
+  const [cmd, ...rest] = process.argv.slice(2)
+  const override = parseMailArgv(rest).flags.override
+  if (cmd === 'send') {
+    const args = parseSendArgs(rest), me = callerFromEnv()
+    requireLane(args.from, `send as ${args.from}`, override, me)
+    if (me && (IMPLEMENTER_IDS as readonly string[]).includes(args.from)) args.fields = { ...args.fields, 'sent-by': tag(args.from, me), ...(override ? { override } : {}) }
+    await sendAndNotify(args)
   } else if (cmd === 'peek') {
     // rule D (Desk 11 Dec): read unread mail WITHOUT consuming it, so a daemon-wake session that cannot do the work leaves it for the interactive session
     const { as } = parsePollArgs(rest)
@@ -319,6 +344,7 @@ async function main(): Promise<void> {
   } else if (cmd === 'defer') {
     // a woken session that cannot do the pending work says so: the daemon stops waking the agent for it until other mail arrives
     const { as } = parsePollArgs(rest)
+    requireLane(as, 'defer its mail', override)
     const ids = listBox(as, 'unread').map((f) => basename(f, '.md'))
     const why = parseMailArgv(rest).flags.why ?? 'needs an interactive session'
     patchWakeRecord(as, { hold: { ids, task: null, at: new Date().toISOString(), by: 'session', why } })
@@ -330,10 +356,12 @@ async function main(): Promise<void> {
     console.log(n.output)
     if (!n.ok) process.exitCode = 3
   } else if (cmd === 'poll') {
+    requireLane(parsePollArgs(rest).as, 'poll its mail', override)
     const result = await pollMail(parsePollArgs(rest))
     console.log(formatPollResult(result))
   } else if (cmd === 'wait') {
     const w = parseWaitArgs(rest)
+    requireLane(w.agent, 'wait for its mail', override)
     const r = await waitForMail(w.agent, w.max, { exec: pool() })
     console.log(r.timedOut ? `(no mail after ${w.max}s): run the wait again` : `mail: ${r.ids.join(' ')} — poll (bion mail poll --as ${w.agent}) and act now`)
   } else {

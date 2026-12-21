@@ -7,6 +7,7 @@ import { isAsleep, readState, setState, type AgentStateFile } from '../core/agen
 import { recordEvent } from '../core/events.js'
 import { deskFor } from '../core/hookPackets.js'
 import { headerLine, lastResult, plainText, wakeLogDir } from '../core/wakeLog.js'
+import { adoptWorkingWindow, claimLane, laneHolder, releaseRound, tag } from '../core/lane.js'
 import { isHeld, liveWakeRun, patchWakeRecord, readWakeRecord, type WakeProfile, type WakeRun } from '../core/wakeRecord.js'
 import { env as bionEnv } from '../env.js'
 import { listBox } from '../mailbox/mailbox.js'
@@ -70,6 +71,7 @@ export function fullWakePrompt(agent: string): string {
     `Then run \`bion mail poll --as ${agent}\`, carry out each directive, and also any open task of yours that an earlier session left unfinished and nothing puts on hold. ` +
     `Many old tasks were finished but never closed: look for the report before you take one up, and do not restart one untouched for over 3 days; name it to your desk instead. ` +
     `If you need an answer or a person, send \`bion mail send --from ${agent} --to ${deskFor(agent)} --intent question\` (or blocked) and stop. ` +
+    `You may not push or use gh; when a directive approves one, ask the window for it: \`bion lane ask ${agent} --action "git push origin main" --in <repo> --why "<who approved it, and why>"\` (a gh command and restart-daemon work the same way), say so in your report, and go on. ` +
     `Report as your rules say, then close each finished task with \`--intent done --field task=<task id>\`. If the typed notify fails, the phone push covers it: do not retry it. ` +
     `Never restart the BionDaemon task (this session runs inside it) and never start another claude process. Poll once more before you finish.`
   )
@@ -85,7 +87,7 @@ export interface WakeOptions {
   mailRoot?: string
   exec?: Executor
   /** Starts the wake; tests replace it. Default: the claude CLI (see wakeCommand). */
-  spawnWake?: (agent: string, st: AgentStateFile, profile: WakeProfile, task: string | null) => WakeChild
+  spawnWake?: (agent: string, st: AgentStateFile, profile: WakeProfile, task: string | null, session: string) => WakeChild
   /** Sends a packet as `agent` to its Desktop; tests replace it. Default: the mail CLI's sendMail. */
   sendPacket?: (agent: string, intent: string, note: string, fields: Record<string, string>) => Promise<void>
   /** Kill a wake that runs longer than this. Default 45 minutes. */
@@ -160,12 +162,11 @@ export function wakeEnv(agent: string, env: NodeJS.ProcessEnv = process.env, pro
   return out
 }
 
-function defaultSpawn(agent: string, st: AgentStateFile, profile: WakeProfile, task: string | null): WakeChild {
+function defaultSpawn(agent: string, st: AgentStateFile, profile: WakeProfile, task: string | null, id: string): WakeChild {
   if (profile === 'narrow') {
     const w = wakeCommand(st, process.env, agent)
     return spawn(w.cmd, w.args, { cwd: w.cwd, env: wakeEnv(agent), stdio: 'ignore', windowsHide: true }) // no shell: the tool patterns hold ( ) and *, which cmd.exe would mangle
   }
-  const id = randomUUID()
   const w = fullWakeCommand(agent, id)
   const dir = wakeLogDir()
   mkdirSync(dir, { recursive: true })
@@ -239,7 +240,7 @@ const RETRY_MS = [15 * 60_000, 60 * 60_000, 3 * 60 * 60_000]
 async function defaultSend(agent: string, intent: string, note: string, fields: Record<string, string>): Promise<void> {
   const { sendMail } = await import('../cli/mail.js')
   // daemon packets never live-notify (Desk 11 Dec spec, rule A); the FAULT line below is the daemon's only notify
-  await sendMail({ from: agent, to: deskFor(agent), intent, refs: [], fields: { ...fields, at: new Date().toISOString() }, note }) // `at`: an identical packet would be dropped as a duplicate
+  await sendMail({ from: agent, to: deskFor(agent), intent, refs: [], fields: { ...fields, 'sent-by': `${agent}/daemon`, at: new Date().toISOString() }, note }) // `at`: an identical packet would be dropped as a duplicate
 }
 
 async function defaultNotify(line: string): Promise<void> {
@@ -327,6 +328,7 @@ async function recordFailure(agent: string, why: string, opts: WakeOptions, now:
 /** Settle a wake that has ended: a failure backs off; one that left the same work pending holds it. */
 async function settle(agent: string, run: WakeRun, child: WakeChild | null, opts: WakeOptions, now: number): Promise<string | null> {
   const ids = unreadIds(agent, opts.mailRoot), task = await openTask(agent, opts.exec).catch(() => run.task)
+  releaseRound(agent, opts.stateRoot)
   // no child: it ended while the daemon was down. A full wake that finished left its JSON result in the log; without one it was cut off
   const failure = child ? wakeFailure(child) : run.log ? (hasResult(run.log) ? wakeFailure({ exitCode: 0, wakeLog: run.log }) : 'cut off by a daemon restart or reboot') : null
   // its SessionEnd hook normally says "down"; a killed or broken wake never got to
@@ -363,6 +365,8 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
       if (failure) out.push({ agent, action: 'failed', why: failure })
     }
     delete ws.running[agent]
+    adoptWorkingWindow(agent, opts.stateRoot, now) // a window mid-task when the round ended
+    const lane = laneHolder(agent, opts.stateRoot, now)
     const st = readState(agent, opts.stateRoot)
     const ids = unreadIds(agent, opts.mailRoot)
     // a live mail wait returns within a second of a packet, so waiting-mail with unread mail means the wait is gone; with only an open
@@ -375,7 +379,8 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
     const outgrown = profile === 'full' && rec.hold?.by === 'daemon' && rec.hold.profile !== 'full'
     const held = !outgrown && isHeld(rec.hold, ids, task) && (ids.length > 0 || !!task)
     const backoff = !!rec.fail && now < new Date(rec.fail.until).getTime()
-    const needs = held ? 'needs interactive session' : backoff ? `wake failed: ${rec.fail!.why}` : st && atPermissionPrompt(st) ? 'stopped at a permission question' : null
+    const needs = held ? 'needs interactive session' : backoff ? `wake failed: ${rec.fail!.why}` : st && atPermissionPrompt(st) ? 'stopped at a permission question'
+      : lane && st?.state === 'waiting' ? 'its window waits on a person' : lane?.sticky ? 'its window took the lane (bion lane release)' : null
     const f = await faultCheck(ws, agent, st, opts, now, profile, needs)
     if (f) { console.log(`[daemon] ${f.why}`); if (profile === 'full') out.push(f) }
     if (!st) { skip('no state'); continue }
@@ -388,6 +393,7 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
     if (held) { skip(`held: ${rec.hold!.why}`); continue }
     if (backoff) { skip(`failed ${rec.fail!.count}x, next try ${rec.fail!.until}`); continue }
     if (profile === 'full' && atPermissionPrompt(st)) { skip('interactive session at a permission question'); continue }
+    if (lane) { skip(`${tag(agent, lane)} holds the lane`); continue }
     const unread = ids.length
     const hist = (ws.history[agent] ?? []).filter((t) => now - t < 3_600_000)
     ws.history[agent] = hist
@@ -409,7 +415,13 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
       continue
     }
     if (isAsleep(agent, opts.stateRoot)) { skip('sleep flag'); continue } // set while the check above ran
-    const started: WakeChild = (opts.spawnWake ?? defaultSpawn)(agent, st, profile, task)
+    const session = randomUUID()
+    if (profile === 'full') { // claimed before the start: a window that is typed in from here on is told so
+      const c = claimLane(agent, { session, kind: 'round' }, { root: opts.stateRoot, now })
+      if (!c.ok) { skip(`${tag(agent, c.holder)} holds the lane`); continue }
+    }
+    let started: WakeChild
+    try { started = (opts.spawnWake ?? defaultSpawn)(agent, st, profile, task, session) } catch (err) { releaseRound(agent, opts.stateRoot); throw err }
     const maxRunMs = profile === 'full' ? opts.fullMaxRunMs ?? (Number(process.env.BION_WAKE_FULL_MAX_MIN) || 360) * 60_000 : opts.maxRunMs ?? 45 * 60_000
     ws.running[agent] = started
     hist.push(now)

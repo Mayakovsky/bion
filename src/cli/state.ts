@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { isAgentState, setState, AGENT_STATES } from '../core/agentState.js'
 import { parseMailArgv } from './mail.js'
+import { callerFromEnv, claimLane } from '../core/lane.js'
 import { isMailWaitCall, isPrimarySession, readHookInput, resolveAgent, str } from './hookInput.js'
 
 // `bion state <agent> <working|idle|waiting|waiting-mail|up|down> [--tool T] [--why W] [--session S]
@@ -21,6 +22,9 @@ async function main(): Promise<void> {
   const hook = await readHookInput()
   const agent = resolveAgent(argAgent, flags.session ? { ...hook, session_id: flags.session } : hook)
   if (state === 'working' && isMailWaitCall(hook)) return
+  // a window at work holds the lane from its first tool call on, if it is free; a refusal only means this session's state is kept apart
+  const me = callerFromEnv(process.env, flags.session ?? str(hook.session_id))
+  if (state === 'working' && me?.kind === 'window') { try { claimLane(agent, me) } catch { /* the lane file is busy: the next call tries again */ } }
   const exec = flags['no-db'] ? undefined : (await import('../db/pool.js')).pool()
   const r = await setState(agent, state, {
     tool: flags.tool ?? str(hook.tool_name),
