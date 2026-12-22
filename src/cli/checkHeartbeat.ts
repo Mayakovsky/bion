@@ -1,12 +1,14 @@
 import '../daemonEnv.js' // first: the phone topic, which env.ts no longer loads
 import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { repoPath } from '../paths.js'
 import { isDaemonAlive, readHeartbeat, heartbeatPath } from '../daemon/heartbeat.js'
-import { notifyForces, type NotifyFn } from '../notify/ntfy.js'
+import { notifyForces, type NotifyFn, type NotifyInput } from '../notify/ntfy.js'
+import { stateDir } from '../core/agentState.js'
+import { liveWakeRun, pidAlive } from '../core/wakeRecord.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -39,6 +41,13 @@ const execFileAsync = promisify(execFile)
 // daemon that does NOT come up after logon still pages, with a message saying so. If the session probe
 // fails, none of this applies and the plain threshold rules above decide — a probe failure can only
 // make this checker noisier, never quieter.
+//
+// Resurrection (Desktop's directive cbd371ef, 22 Dec 2026): where DOWN would page, the checker first starts the daemon again. Limits:
+// RESTART_MAX tries in any hour, RESTART_EVERY_MS apart; when the last of them did not help, one more page says so. The count
+// outlives a recovery, so a daemon that dies again and again is not restarted without end. Nothing is started before logon (the
+// daemon needs the desktop), and a hung daemon is not killed while a round runs inside it. The try is saved before the page goes
+// out: with no network the page fails, the restart does not. A page ntfy refuses counts as not sent and is tried again.
+// To keep the daemon down on purpose: Disable-ScheduledTask BionDaemon.
 
 export const STALE_MAX_AGE_MS = 180_000
 export const STALE_CONSECUTIVE_CHECKS = 2
@@ -54,6 +63,9 @@ export const STUCK_MAX_AGE_MS = 600_000
 // covers a normal start AND every scheduled retry. A DOWN then still needs STALE_MAX_AGE_MS more plus
 // STALE_CONSECUTIVE_CHECKS, i.e. a daemon that never starts pages roughly 7-8 minutes after logon.
 export const LOGON_GRACE_MS = 240_000
+export const RESTART_MAX = 3
+export const RESTART_EVERY_MS = 5 * 60_000
+const RESTART_WINDOW_MS = 60 * 60_000
 
 interface AlertState {
   alerted: boolean
@@ -64,6 +76,10 @@ interface AlertState {
   stuckAlerted?: boolean
   stuckSince?: string
   stuckStreak?: number
+  /** When the checker started the daemon in the last hour. */
+  restarts?: string[]
+  /** The "restarts keep failing" page went out for this outage. */
+  gaveUp?: boolean
   /** When this state was last written; lets a later boot recognise state left over from before it. */
   updatedAt?: string
 }
@@ -127,6 +143,39 @@ function writeState(state: AlertState, path = statePath()): void {
   writeFileSync(path, JSON.stringify(state, null, 2), 'utf8')
 }
 
+/** What one restart try came to: `started` = the task was started, `failed` = it could not be, `held` / `off` = left alone on purpose. */
+export interface RestartResult {
+  outcome: 'started' | 'failed' | 'held' | 'off'
+  why: string
+}
+export type RestartFn = () => Promise<RestartResult>
+
+/** Agents with a round running now. */
+function liveRounds(): string[] {
+  const dir = stateDir()
+  if (!existsSync(dir)) return []
+  return readdirSync(dir).filter((f) => f.endsWith('.wake.json')).map((f) => f.slice(0, -'.wake.json'.length)).filter((a) => liveWakeRun(a))
+}
+
+/** Start the BionDaemon task again. A daemon that hangs (its process is alive, its heartbeat is not) is stopped first. */
+export async function restartDaemon(): Promise<RestartResult> {
+  try {
+    const { stdout } = await execFileAsync('schtasks', ['/query', '/tn', 'BionDaemon', '/xml'], { timeout: 15_000, windowsHide: true })
+    if (/<Settings>[\s\S]*<Enabled>false<\/Enabled>[\s\S]*<\/Settings>/.test(stdout)) return { outcome: 'off', why: 'the task BionDaemon is disabled' }
+    const hb = readHeartbeat()
+    if (hb && pidAlive(hb.pid)) {
+      const rounds = liveRounds()
+      if (rounds.length) return { outcome: 'held', why: `pid ${hb.pid} hangs, but a round is running (${rounds.join(', ')}) and a restart would kill it` }
+    }
+    // also ends a launch wrapper that is waiting to retry; kills the pid only if it really is the daemon
+    await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', repoPath('scripts', 'stop-daemon.ps1')], { timeout: 40_000, windowsHide: true })
+    await execFileAsync('schtasks', ['/run', '/tn', 'BionDaemon'], { timeout: 15_000, windowsHide: true })
+    return { outcome: 'started', why: 'task BionDaemon started' }
+  } catch (err) {
+    return { outcome: 'failed', why: ((err as { stderr?: string }).stderr || (err as Error).message).trim().split('\n')[0]! }
+  }
+}
+
 export interface CheckDeps {
   hbPath?: string
   statePath?: string
@@ -134,10 +183,13 @@ export interface CheckDeps {
   now?: number
   /** Boot/logon probe override (tests). Defaults to the real CIM probe. */
   session?: SessionProbe
+  /** Starts the daemon again; without it nothing is restarted (tests). The real checker passes restartDaemon. */
+  restart?: RestartFn
 }
 
 export type CheckOutcome =
   | 'alerted-stale'
+  | 'alerted-restarts-failing'
   | 'alerted-recovered'
   | 'pending-stale'
   | 'quiet-stale'
@@ -154,12 +206,18 @@ export interface CheckResult {
   ageMs: number | null
   /** Present only when the session probe ran this check (diagnostics for the log line). */
   session?: SessionInfo | null
+  /** Present only when this check tried a restart. */
+  restart?: RestartResult
 }
 
 export async function checkHeartbeat(deps: CheckDeps = {}): Promise<CheckResult> {
   const hbPath = deps.hbPath ?? heartbeatPath()
   const sPath = deps.statePath ?? statePath()
-  const notify = deps.notify ?? notifyForces
+  const send = deps.notify ?? notifyForces
+  const notify = async (i: NotifyInput): Promise<void> => {
+    const r = await send(i)
+    if (!r.sent && !r.dryRun) throw new Error(`ntfy refused "${i.title}" (${r.status}), trying again at the next check`)
+  }
   const now = deps.now ?? Date.now()
   const stamp = (s: AlertState): AlertState => ({ ...s, updatedAt: new Date(now).toISOString() })
 
@@ -167,6 +225,11 @@ export async function checkHeartbeat(deps: CheckDeps = {}): Promise<CheckResult>
   const alive = isDaemonAlive(hbPath, STALE_MAX_AGE_MS, now)
   const ageMs = hb ? now - new Date(hb.ts).getTime() : null
   let state = readState(sPath)
+  // carried through every reset below except a reboot's
+  const recent = (): { restarts?: string[] } => {
+    const restarts = (state.restarts ?? []).filter((t) => now - new Date(t).getTime() < RESTART_WINDOW_MS)
+    return restarts.length ? { restarts } : {}
+  }
 
   // Ask the machine about boot/logon only when it can change the answer: the heartbeat is stale, or
   // there is alert state that might be left over from before a reboot. Healthy minutes stay free.
@@ -198,7 +261,7 @@ export async function checkHeartbeat(deps: CheckDeps = {}): Promise<CheckResult>
         // (it launches at logon): silent. If it DID beat this boot, the session ending killed it — a
         // real failure — and the normal DOWN rules below apply.
         if (hbMs < session.bootMs) {
-          writeState(stamp({ alerted: false }), sPath)
+          writeState(stamp({ alerted: false, ...recent() }), sPath)
           return { outcome: 'quiet-prelogon', ageMs, session }
         }
       } else if (hbMs < session.logonMs) {
@@ -213,26 +276,58 @@ export async function checkHeartbeat(deps: CheckDeps = {}): Promise<CheckResult>
       }
     }
 
+    const streak = (state.staleStreak ?? 0) + 1
+    if (!state.alerted && streak < STALE_CONSECUTIVE_CHECKS) {
+      writeState(stamp({ ...state, alerted: false, staleStreak: streak }), sPath)
+      return { outcome: 'pending-stale', ageMs, session }
+    }
+
+    // Down for certain: start it again, then page.
+    const { restarts = [] } = recent()
+    const last = restarts.length ? new Date(restarts[restarts.length - 1]!).getTime() : 0
+    const due = now - last >= RESTART_EVERY_MS
+    const spent = restarts.length >= RESTART_MAX
+    let restart: RestartResult | undefined
+    if (deps.restart && due && !spent && session?.logonMs !== null) {
+      const tried = [...restarts, new Date(now).toISOString()]
+      writeState(stamp({ ...state, staleStreak: streak, restarts: tried }), sPath) // first: a check cut off here has still used its try
+      restart = await deps.restart()
+      if (restart.outcome === 'started' || restart.outcome === 'failed') restarts.push(tried[tried.length - 1]!)
+    }
+    state = { ...state, staleStreak: streak, restarts }
+    writeState(stamp(state), sPath)
+
     if (!state.alerted) {
-      const streak = (state.staleStreak ?? 0) + 1
-      if (streak < STALE_CONSECUTIVE_CHECKS) {
-        writeState(stamp({ ...state, alerted: false, staleStreak: streak }), sPath)
-        return { outcome: 'pending-stale', ageMs, session }
-      }
-      const message = failedToStart
-        ? `daemon failed to come up after logon: no heartbeat since the interactive logon at ${new Date(session!.logonMs!).toISOString()} (${Math.round((now - session!.logonMs!) / 60000)} min ago; grace ${LOGON_GRACE_MS / 60000} min). The scheduled task BionDaemon did not start it or it exited. Check .bion/daemon/daemon.log, then "schtasks /run /tn BionDaemon".`
-        : `heartbeat stale (${hb ? `${Math.round(ageMs! / 1000)}s` : 'no heartbeat file at all'}, threshold ${STALE_MAX_AGE_MS / 1000}s). Check now — this either means the daemon crashed or its scheduled task didn't survive a session/logon boundary (a known failure mode). Run "bion status" or check .bion/daemon/daemon.log on the box.`
+      const cause = failedToStart
+        ? `daemon failed to come up after logon: no heartbeat since the interactive logon at ${new Date(session!.logonMs!).toISOString()} (${Math.round((now - session!.logonMs!) / 60000)} min ago; grace ${LOGON_GRACE_MS / 60000} min). The scheduled task BionDaemon did not start it or it exited.`
+        : `heartbeat stale (${hb ? `${Math.round(ageMs! / 1000)}s` : 'no heartbeat file at all'}, threshold ${STALE_MAX_AGE_MS / 1000}s): the daemon crashed, hangs, or its task did not survive a session/logon boundary.`
+      let action = ''
+      if (restart?.outcome === 'started') action = ` Restarting it now (try ${restarts.length} of ${RESTART_MAX}); a "recovered" follows if it holds.`
+      else if (restart?.outcome === 'failed') action = ` Restart try ${restarts.length} of ${RESTART_MAX} failed: ${restart.why}.`
+      else if (restart) action = ` Not restarted: ${restart.why}.`
+      else if (deps.restart && session?.logonMs === null) action = ' Not restarted: nobody is logged in; it starts at the next logon.'
+      else if (deps.restart && spent) action = ` Not restarted: ${RESTART_MAX} restarts in the last hour did not hold.`
+      else if (deps.restart) action = ' The last restart was under 5 min ago; the next try follows.'
       await notify({
         title: 'Bion daemon DOWN',
-        message,
+        message: `${cause}${action} If it stays down: "bion status", .bion/daemon/daemon.log, then "schtasks /run /tn BionDaemon".`,
         priority: 5,
         tags: ['bion', 'daemon', 'warning', 'rotating_light'],
       })
-      writeState(stamp({ alerted: true, since: new Date(now).toISOString() }), sPath)
-      return { outcome: 'alerted-stale', ageMs, session }
+      writeState(stamp({ ...state, alerted: true, since: new Date(now).toISOString(), gaveUp: spent }), sPath)
+      return { outcome: 'alerted-stale', ageMs, session, restart }
     }
-    writeState(stamp(state), sPath)
-    return { outcome: 'quiet-stale', ageMs, session }
+    if (deps.restart && spent && due && !state.gaveUp) {
+      await notify({
+        title: 'Bion daemon: restarts keep failing',
+        message: `still down after ${RESTART_MAX} restarts in the last hour. No agent can be woken. Look at .bion/daemon/daemon.log on the box. The next try comes when the oldest is an hour old.`,
+        priority: 5,
+        tags: ['bion', 'daemon', 'warning', 'rotating_light'],
+      })
+      writeState(stamp({ ...state, gaveUp: true }), sPath)
+      return { outcome: 'alerted-restarts-failing', ageMs, session }
+    }
+    return { outcome: 'quiet-stale', ageMs, session, restart }
   }
 
   // Process is alive from here on.
@@ -245,7 +340,7 @@ export async function checkHeartbeat(deps: CheckDeps = {}): Promise<CheckResult>
       priority: 3,
       tags: ['bion', 'daemon', 'white_check_mark'],
     })
-    writeState(stamp({ alerted: false }), sPath) // also clears any stale stuck/streak fields: a fresh process starts clean
+    writeState(stamp({ alerted: false, ...recent() }), sPath) // also clears any stale stuck/streak fields: a fresh process starts clean
     return { outcome: 'alerted-recovered', ageMs, session }
   }
 
@@ -270,7 +365,7 @@ export async function checkHeartbeat(deps: CheckDeps = {}): Promise<CheckResult>
       priority: 5,
       tags: ['bion', 'daemon', 'warning', 'hourglass'],
     })
-    writeState(stamp({ alerted: false, stuckAlerted: true, stuckSince: new Date(now).toISOString() }), sPath)
+    writeState(stamp({ alerted: false, ...recent(), stuckAlerted: true, stuckSince: new Date(now).toISOString() }), sPath)
     return { outcome: 'alerted-stuck', ageMs, session }
   }
 
@@ -282,20 +377,20 @@ export async function checkHeartbeat(deps: CheckDeps = {}): Promise<CheckResult>
       priority: 3,
       tags: ['bion', 'daemon', 'white_check_mark'],
     })
-    writeState(stamp({ alerted: false }), sPath)
+    writeState(stamp({ alerted: false, ...recent() }), sPath)
     return { outcome: 'alerted-stuck-recovered', ageMs, session }
   }
 
   if (stuck) return { outcome: 'quiet-stuck', ageMs, session } // already paged; stay silent
 
   // Healthy: drop any absorbed-blip streaks so the next blip counts from zero.
-  if (state.staleStreak || state.stuckStreak) writeState(stamp({ alerted: false }), sPath)
+  if (state.staleStreak || state.stuckStreak) writeState(stamp({ alerted: false, ...recent() }), sPath)
   return { outcome: 'quiet-healthy', ageMs, session }
 }
 
 const isMain = !!process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
 if (isMain) {
-  checkHeartbeat()
+  checkHeartbeat({ restart: restartDaemon })
     .then((r) => {
       const sess =
         r.session === undefined
@@ -303,7 +398,7 @@ if (isMain) {
           : r.session === null
             ? ' session=probe-failed'
             : ` boot=${new Date(r.session.bootMs).toISOString()} logon=${r.session.logonMs === null ? 'none' : new Date(r.session.logonMs).toISOString()}`
-      console.log(`[check-heartbeat] ${r.outcome} (age=${r.ageMs === null ? 'n/a' : `${Math.round(r.ageMs / 1000)}s`})${sess}`)
+      console.log(`[check-heartbeat] ${r.outcome} (age=${r.ageMs === null ? 'n/a' : `${Math.round(r.ageMs / 1000)}s`})${r.restart ? ` restart=${r.restart.outcome} (${r.restart.why})` : ''}${sess}`)
       process.exit(0)
     })
     .catch((err) => {
