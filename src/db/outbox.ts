@@ -95,7 +95,8 @@ async function ensurePublished(payload: PublishPayload): Promise<'published' | '
 /**
  * Drain pending entries. publish is claimed straight to 'done' then materialized (idempotent). notify
  * is claimed to 'sending', SENT, then marked 'done' — so a crash between the send and the mark leaves
- * the row 'sending' for the reconciler to re-send (at-least-once). A failure reverts to 'pending'.
+ * the row 'sending' for the reconciler to re-send (at-least-once). A failure reverts to 'pending'; after a failed push the other
+ * pushes wait for the next drain (they would fail too, each after a timeout), the mail still goes out, and the first error is thrown.
  * On the session login a notify stays 'pending': the phone topic is the daemon's, and its next tick sends it. (Without this the
  * unset topic would read as a dry run and the push would be marked done, unsent.)
  */
@@ -105,6 +106,7 @@ export async function drainOutbox(deps: DrainDeps = {}): Promise<DrainResult> {
     `SELECT id, kind, payload, status, dedup_key, attempts FROM outbox WHERE status = 'pending' ORDER BY created`,
   )
   const out: DrainResult = { published: 0, notifications: [] }
+  let pushError: unknown
 
   for (const e of pending.rows) {
     if (e.kind === 'publish') {
@@ -117,7 +119,7 @@ export async function drainOutbox(deps: DrainDeps = {}): Promise<DrainResult> {
         throw err
       }
     } else {
-      if (!deps.notify && env.onSessionLogin) continue
+      if (pushError !== undefined || (!deps.notify && env.onSessionLogin)) continue
       if (!(await claimSending(e.id))) continue
       try {
         const result = await notify(e.payload as NotifyPayload)
@@ -125,29 +127,21 @@ export async function drainOutbox(deps: DrainDeps = {}): Promise<DrainResult> {
         out.notifications.push({ dedupKey: e.dedup_key, result })
       } catch (err) {
         await markPending(e.id) // send failed → retry next drain
-        throw err
+        pushError = err ?? new Error('push failed')
       }
     }
   }
+  if (pushError !== undefined) throw pushError
   return out
 }
 
 /**
- * Recover notify entries stuck in 'sending' (a crash occurred between claim and mark-done). Re-send
- * and mark done. This is the notify half of at-least-once; a duplicate send here is acceptable.
+ * Put notify entries stuck in 'sending' (a crash between claim and mark-done) back to 'pending', for the drain to re-send. This is the
+ * notify half of at-least-once; a duplicate send is acceptable. Not sent from here: a send that failed here left its row in 'sending',
+ * which no drain looks at.
  */
-async function recoverSendingNotifies(deps: DrainDeps = {}): Promise<DrainResult['notifications']> {
-  const notify = deps.notify ?? ((i: NotifyInput) => notifyForces(i))
-  const stuck = await query<OutboxRow>(
-    `SELECT id, kind, payload, status, dedup_key, attempts FROM outbox WHERE kind = 'notify' AND status = 'sending' ORDER BY created`,
-  )
-  const out: DrainResult['notifications'] = []
-  for (const e of stuck.rows) {
-    const result = await notify(e.payload as NotifyPayload)
-    await markDone(e.id)
-    out.push({ dedupKey: e.dedup_key, result })
-  }
-  return out
+async function recoverSendingNotifies(): Promise<void> {
+  await query(`UPDATE outbox SET status = 'pending' WHERE kind = 'notify' AND status = 'sending'`)
 }
 
 /**
@@ -191,9 +185,8 @@ export async function repairPublishes(): Promise<number> {
  */
 export async function reconcile(deps: DrainDeps = {}): Promise<DrainResult & { repaired: number }> {
   const repaired = await repairPublishes()
-  const recovered = await recoverSendingNotifies(deps)
-  const drained = await drainOutbox(deps)
-  return { published: drained.published, notifications: [...recovered, ...drained.notifications], repaired }
+  await recoverSendingNotifies()
+  return { ...(await drainOutbox(deps)), repaired }
 }
 
 /**

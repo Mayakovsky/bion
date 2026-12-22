@@ -1,5 +1,6 @@
 import '../daemonEnv.js' // first: the daemon's own login, before env.ts looks for one
 import { fileURLToPath } from 'node:url'
+import { lookup } from 'node:dns/promises'
 import { resolve } from 'node:path'
 import { drainOutbox, reconcile, notifyDurably } from '../db/outbox.js'
 import { recordEvent } from '../core/events.js'
@@ -21,6 +22,7 @@ import { createWakeState, defaultSend, FULL_WAKE_AGENTS, wakeTick, type WakeOpti
 import { restartTick } from './restart.js'
 import { liveWakeRun } from '../core/wakeRecord.js'
 import { pushForces, sendOrThrow } from '../notify/push.js'
+import type { NotifyFn } from '../notify/ntfy.js'
 
 // Persistent daemon — makes Bion a live process so the outbox, watchers, and (later)
 // the Auto Mode loop actually run. Local-while-machine-is-up is the accepted posture; the
@@ -58,6 +60,10 @@ export interface DaemonOptions {
   kovWatch?: KovWatchOptions
   /** Comms hardening H5 (wake.ts): wake a silent implementer. Off unless given (tests); the real daemon passes {}. */
   wake?: WakeOptions
+  /** Wait for the network before the first push (waitForNetwork). Off unless given (tests); the real daemon passes {}. */
+  network?: NetworkWait
+  /** Push sender override for the startup path (tests). */
+  notify?: NotifyFn
   /** Extension hook (Auto Mode / usage checks are wired in here in E3). */
   onTick?: (tick: number) => Promise<void>
 }
@@ -155,6 +161,34 @@ async function recordDbOutage(o: DbOutage, failedTicks: number): Promise<void> {
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
+export interface NetworkWait {
+  maxMs?: number
+  everyMs?: number
+  /** Resolves when the network answers, rejects when it does not. */
+  probe?: () => Promise<unknown>
+}
+
+/** At logon the daemon can be up before the network is (22 Dec 2026: 6 s after launch, ENOTFOUND). Wait for the push host's name to
+ *  resolve, at most `maxMs`, then go on either way: without a network the loop still runs and the pushes stay queued. */
+export async function waitForNetwork(w: NetworkWait = {}): Promise<boolean> {
+  if (!w.probe && !env.ntfyUrl) return true
+  const probe = w.probe ?? (() => lookup(new URL(env.ntfyUrl).hostname))
+  const began = Date.now()
+  for (let tries = 1; ; tries++) {
+    try {
+      await probe()
+      if (tries > 1) console.log(`[daemon] network up after ${Math.round((Date.now() - began) / 1000)}s`)
+      return true
+    } catch (err) {
+      if (Date.now() - began >= (w.maxMs ?? 30_000)) {
+        console.error(`[daemon] no network after ${Math.round((Date.now() - began) / 1000)}s (${(err as { code?: string }).code ?? (err as Error).name}), starting without it`)
+        return false
+      }
+      await sleep(w.everyMs ?? 2_000)
+    }
+  }
+}
+
 /** Run the daemon loop until SIGINT/SIGTERM. */
 export async function runDaemon(opts: DaemonOptions = {}): Promise<void> {
   console.log('[daemon] runDaemon entered') // startup trace
@@ -200,6 +234,19 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<void> {
     payload: { pid: process.pid, reactive: reactiveMode(), auto: autoModeSetting() },
     dedupKey: `daemon.start:${process.pid}:${startedAt}`,
   })
+
+  // Liveness timer: writes the heartbeat on its own cadence so it keeps beating through the network wait, a long tick
+  // and while the DB is unreachable. Not unref'd on purpose — it dies with the loop (cleared below).
+  const hbTimer = setInterval(() => {
+    try {
+      writeHeartbeat(currentHeartbeat(), hbPath)
+    } catch (err) {
+      console.error('[daemon] heartbeat write failed (non-fatal):', (err as Error).message)
+    }
+  }, opts.heartbeatIntervalMs ?? 15_000)
+
+  if (opts.network) await waitForNetwork(opts.network)
+  const notify = opts.notify ?? sendOrThrow
   // Ping Forces so a successful launch is observable on the phone, not just in the DB.
   // Durable + at-least-once; dry-run (no ping) when BION_NTFY_URL is unset. Non-fatal on failure.
   await notifyDurably(
@@ -210,19 +257,13 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<void> {
       tags: ['bion', 'daemon'],
     },
     `notify:daemon.start:${process.pid}:${startedAt}`,
+    { notify },
   ).catch((err) => console.error('[daemon] start-ping failed (non-fatal):', (err as Error).message))
   // On restart, recover any intents left in flight by a prior crash (production posture).
-  if (opts.reconcileOnStart ?? true) await reconcile()
-
-  // Liveness timer: writes the heartbeat on its own cadence so it keeps beating through a long tick
-  // and while the DB is unreachable. Not unref'd on purpose — it dies with the loop (cleared below).
-  const hbTimer = setInterval(() => {
-    try {
-      writeHeartbeat(currentHeartbeat(), hbPath)
-    } catch (err) {
-      console.error('[daemon] heartbeat write failed (non-fatal):', (err as Error).message)
-    }
-  }, opts.heartbeatIntervalMs ?? 15_000)
+  // Never fatal: what it could not send stays queued, and every tick drains the queue (22 Dec 2026: a push that failed here ended the daemon).
+  if (opts.reconcileOnStart ?? true) {
+    await reconcile({ notify }).catch((err) => console.error('[daemon] startup reconcile failed, the ticks retry (non-fatal):', (err as Error).message))
+  }
 
   let n = 0
   let dbOutage: DbOutage | null = null
@@ -270,7 +311,7 @@ console.log('[daemon] module loaded, isMain=', isMain) // startup trace
 if (isMain) {
   // Real daemon: each tick also runs usage check + one Auto Mode step (default shadow: logs, no dispatch).
   const { autoTick } = await import('../auto/autoMode.js')
-  runDaemon({ kovWatch: {}, wake: {}, onTick: () => autoTick({}) }).catch((err) => {
+  runDaemon({ network: {}, kovWatch: {}, wake: {}, onTick: () => autoTick({}) }).catch((err) => {
     console.error('[daemon] fatal:', err)
     process.exit(1)
   })
