@@ -112,6 +112,9 @@ the CLI's, `.env.owner` the migration lane's. The daemon passes none of its `BIO
 restart, after which the Claude desktop app must be reopened (its mail servers read their login once, at start).
 A restart needs a yes in the agent's window, unless Desktop's mail carries `restart-grant=yes`: then `bion lane restart <agent> --grant <mail id>`
 has the daemon restart itself once no round is running (`src/daemon/restart.ts`).
+A Desk stops its own Kov's running round with `bion mail send --from <desk> --to <kov> --intent stop --note "<why>"`. The daemon looks
+every 2 seconds, ends the round and everything it started, puts the task it held back in the queue, reports by mail, and starts no
+round for that Kov until new mail comes (`src/daemon/stop.ts`). A session in a window is out of its reach.
 A daemon that crashes is started again by its wrapper (`scripts/run-daemon.ps1`, 3 tries a minute apart), then by the heartbeat
 checker (3 tries an hour). To keep it down on purpose: `Disable-ScheduledTask BionDaemon`.
 A phone push from a session is queued and the daemon sends it on its next tick.

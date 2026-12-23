@@ -8,12 +8,13 @@ import { KovAdapter } from '../adapters/kov.js'
 import { DesktopAdapter } from '../adapters/desktop.js'
 import { isValidProjectName, listBox, RESERVED_BOX_NAMES } from '../mailbox/mailbox.js'
 import type { AgentAdapter, DispatchResult, PollResult } from '../adapters/types.js'
-import { claimTaskForMessage, closeTasksForReport, createDirectiveTask, DIRECTIVE_INTENTS, CLOSING_INTENTS } from '../core/directiveTasks.js'
+import { claimTaskForMessage, closeTasksForReport, createDirectiveTask, reclaimTasks, DIRECTIVE_INTENTS, CLOSING_INTENTS } from '../core/directiveTasks.js'
 import { clearSleepFlag, patchState, readState, setSleepFlag, unreadCount } from '../core/agentState.js'
 import { waitForMail } from '../core/gate.js'
 import { pool } from '../db/pool.js'
 import { basename } from 'node:path'
-import { patchWakeRecord } from '../core/wakeRecord.js'
+import { deskFor } from '../core/hookPackets.js'
+import { patchWakeRecord, readWakeRecord } from '../core/wakeRecord.js'
 import { callerFromEnv, claimLane, tag, type Caller } from '../core/lane.js'
 import { pushForces } from '../notify/push.js'
 
@@ -126,6 +127,12 @@ function adapterFor(id: string, mailRoot?: string): AgentAdapter {
  * throws if packet.recipient !== that adapter's id, so --to must resolve the right instance).
  */
 export async function sendMail(args: SendArgs, opts: { mailRoot?: string } = {}): Promise<DispatchResult> {
+  // `stop` is an order to the daemon (daemon/stop.ts), not reading matter: only an agent's own Desk gives it, and every one counts, so two alike are never taken for one
+  if (args.intent === 'stop') {
+    if (!(IMPLEMENTER_IDS as readonly string[]).includes(args.to)) throw new Error(`mail send: ${args.to} has no rounds to stop`)
+    if (args.from !== deskFor(args.to)) throw new Error(`mail send: only ${deskFor(args.to)} may stop ${args.to}`)
+    args = { ...args, type: 'stop', fields: { ...args.fields, at: new Date().toISOString() } }
+  }
   const msg = pointer(args.intent, { refs: args.refs, fields: args.fields, note: args.note })
   const v = validate(msg)
   if (!v.ok) throw new Error(`mail send: validation failed — ${v.errors.join('; ')}`)
@@ -148,7 +155,7 @@ export async function sendMail(args: SendArgs, opts: { mailRoot?: string } = {})
   // any other packet to it ends the sleep.
   if ((IMPLEMENTER_IDS as readonly string[]).includes(args.to)) {
     if (args.intent === 'sleep' && (DESKTOP_IDS as readonly string[]).includes(args.from)) setSleepFlag(args.to, `sleep from ${args.from}: ${args.note ?? ''}`.trim())
-    else clearSleepFlag(args.to)
+    else if (args.intent !== 'stop') clearSleepFlag(args.to) // a stop must not wake a sleeper
   }
 
   // Directives are tasks (§7.4): a directive-class packet queues one for its recipient; a done/closed/
@@ -179,6 +186,14 @@ export async function pollMail(args: PollArgs, opts: { mailRoot?: string } = {})
       })
     }
   }
+  // a round the Desk stopped left its task in the queue
+  const again = readWakeRecord(args.as).requeued
+  if (again?.length) {
+    result.requeued = await reclaimTasks(args.as, again)
+    patchWakeRecord(args.as, { requeued: undefined })
+    const t = result.requeued[0]
+    if (t && !result.consumed.some((c) => c.task)) patchState(args.as, { current_task: { id: t.id, status: t.status, message_ref: t.message_ref, since: new Date().toISOString() } })
+  }
   patchState(args.as, { unread_count: unreadCount(args.as, opts.mailRoot) })
   return result
 }
@@ -208,6 +223,10 @@ export function formatPollResult(result: PollResult): string {
     if (msg.refs.length) lines.push(`  refs=${msg.refs.join(',')}`)
     for (const [k, val] of Object.entries(msg.fields)) lines.push(`  field ${k}=${val}`)
     if (msg.note) lines.push(`  note: ${msg.note}`)
+  }
+  for (const t of result.requeued ?? []) {
+    lines.push(`[requeued] task ${t.id} (${t.status}): ${t.title}`)
+    lines.push('  your Desk stopped the round that held it. Follow the new mail first; go on with this task unless that mail says otherwise. Check git status for half-done work.')
   }
   for (const f of result.flagged) {
     lines.push(`[flagged] ${f.path} — ${f.reason} (content_sha256=${f.content_sha256})`)
