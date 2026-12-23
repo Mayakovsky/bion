@@ -46,6 +46,8 @@ export interface FlaggedPacket {
 export interface PollResult {
   consumed: ConsumedPacket[]
   flagged: FlaggedPacket[]
+  /** Tasks of a round that was stopped, claimed again by this poll (set by `bion mail poll`). */
+  requeued?: (Task & { message_ref: string | null })[]
 }
 
 export interface AgentAdapter {

@@ -20,6 +20,7 @@ import { env } from '../env.js'
 import { createKovWatchState, kovWatchTick, type KovWatchOptions } from './kovWatch.js'
 import { createWakeState, defaultSend, FULL_WAKE_AGENTS, wakeTick, type WakeOptions } from './wake.js'
 import { restartTick } from './restart.js'
+import { stopTick } from './stop.js'
 import { liveWakeRun } from '../core/wakeRecord.js'
 import { pushForces, sendOrThrow } from '../notify/push.js'
 import type { NotifyFn } from '../notify/ntfy.js'
@@ -245,6 +246,17 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<void> {
     }
   }, opts.heartbeatIntervalMs ?? 15_000)
 
+  // A stop must bite at once, not at the next tick (45 s, and a tick can itself run a minute): its own timer, one look at a time.
+  let looking = false, stopError = ''
+  const stopTimer = opts.wake ? setInterval(() => {
+    if (looking) return
+    looking = true
+    stopTick(wakeState, { exec: opts.wake!.exec ?? pool(), send: opts.wake!.sendPacket ?? defaultSend, stateRoot: opts.wake!.stateRoot, mailRoot: opts.wake!.mailRoot, agents: opts.wake!.agents })
+      .then((done) => { stopError = ''; for (const s of done) console.log(`[daemon] stop ${s.agent}: ${s.result} (mail ${s.mail.slice(0, 8)})`) })
+      .catch((err) => { const e = (err as Error).message; if (e !== stopError) console.error('[daemon] stop check failed, retrying (said once):', e); stopError = e })
+      .finally(() => { looking = false })
+  }, 2_000) : undefined
+
   if (opts.network) await waitForNetwork(opts.network)
   const notify = opts.notify ?? sendOrThrow
   // Ping Forces so a successful launch is observable on the phone, not just in the DB.
@@ -302,6 +314,7 @@ export async function runDaemon(opts: DaemonOptions = {}): Promise<void> {
     for (let waited = 0; waited < delay && running; waited += 1000) await sleep(Math.min(1000, delay))
   }
   clearInterval(hbTimer)
+  clearInterval(stopTimer)
   await closePool()
   releaseLock(lockPath) // clean shutdown removes our pidfile (only if still ours)
 }

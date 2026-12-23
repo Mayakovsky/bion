@@ -60,6 +60,19 @@ export async function openTasksFor(agent: string, exec: Executor = pool()): Prom
   return res.rows
 }
 
+/** A stop put the round that held `id` to an end: the task waits in the queue again. False when it was not open. */
+export async function requeueTask(agent: string, id: string, exec: Executor = pool()): Promise<boolean> {
+  const res = await exec.query(`UPDATE tasks SET status = 'queued', updated = now() WHERE id = $1 AND owner = $2 AND status IN ('claimed','in_progress') RETURNING id`, [id, agent])
+  return res.rows.length > 0
+}
+
+/** Claim requeued tasks again. Their mail was consumed long ago, so claimTaskForMessage never sees them. */
+export async function reclaimTasks(agent: string, ids: string[], exec: Executor = pool()): Promise<DirectiveTask[]> {
+  if (!ids.length) return []
+  const res = await exec.query<DirectiveTask>(`UPDATE tasks SET status = 'claimed', updated = now() WHERE id = ANY($1) AND owner = $2 AND status = 'queued' RETURNING ${TASK_COLUMNS}`, [ids, agent])
+  return res.rows
+}
+
 // A task reference as people write it: the task id (`msg-1a2b3c4d`), a message id, or the packet's file
 // id (the uuid `bion mail poll` shows in the path), in full or as its first 8 hex digits.
 const REF_ID_RE = /\b[0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\b/gi

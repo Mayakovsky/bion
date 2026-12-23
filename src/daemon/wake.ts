@@ -8,7 +8,7 @@ import { recordEvent } from '../core/events.js'
 import { deskFor } from '../core/hookPackets.js'
 import { headerLine, lastResult, plainText, wakeLogDir } from '../core/wakeLog.js'
 import { adoptWorkingWindow, claimLane, laneHolder, releaseRound, tag } from '../core/lane.js'
-import { isHeld, liveWakeRun, patchWakeRecord, readWakeRecord, standingParks, type WakeProfile, type WakeRun } from '../core/wakeRecord.js'
+import { isHeld, isStopped, liveWakeRun, patchWakeRecord, readWakeRecord, standingParks, type WakeProfile, type WakeRun } from '../core/wakeRecord.js'
 import { env as bionEnv } from '../env.js'
 import { listBox } from '../mailbox/mailbox.js'
 import { pushForces } from '../notify/push.js'
@@ -123,10 +123,13 @@ export interface WakeState {
   running: Record<string, WakeChild>
   /** rule C: the fault each agent was last notified for ('' = none open); a fault notifies once, again only after it clears */
   fault: Record<string, string>
+  /** a round is being started, or stopped (stop.ts), for this agent right now: the other of the two keeps off */
+  launching: Record<string, boolean>
+  stopping: Record<string, boolean>
 }
 
 export function createWakeState(): WakeState {
-  return { history: {}, alarmedAt: {}, running: {}, fault: {} }
+  return { history: {}, alarmedAt: {}, running: {}, fault: {}, launching: {}, stopping: {} }
 }
 
 export interface WakeDecision {
@@ -376,6 +379,7 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
   for (const agent of opts.agents ?? ['kov', 'kov2', 'kov3', 'kov4']) {
     const skip = (why: string) => out.push({ agent, action: 'skip', why })
     const profile = (opts.profileFor ?? wakeProfile)(agent)
+    if (ws.stopping[agent]) { skip('being stopped'); continue }
     const child = ws.running[agent]
     if (child && !finished(child)) { skip('a wake is still running'); continue }
     if (!child && liveWakeRun(agent, opts.stateRoot, now)) { skip('a wake from before the daemon restarted is still running'); continue }
@@ -395,6 +399,7 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
     const inWait = st?.state === 'waiting-mail' && !(profile === 'full' && now - new Date(st.since).getTime() > 30 * 60_000)
     const task = !st || inWait ? null : await openTask(agent, opts.exec, opts, now)
     const rec = readWakeRecord(agent, opts.stateRoot)
+    if (isStopped(rec.hold, ids)) { ws.fault[agent] = ''; skip(rec.hold!.why); continue } // his Desk wants him still: no wake, no FAULT
     // what a narrow wake could not do is no reason to keep a full one from it
     const outgrown = profile === 'full' && rec.hold?.by === 'daemon' && rec.hold.profile !== 'full'
     const held = !outgrown && isHeld(rec.hold, ids, task) && (ids.length > 0 || !!task)
@@ -418,6 +423,8 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
     const unread = ids.length
     const hist = (ws.history[agent] ?? []).filter((t) => now - t < 3_600_000)
     ws.history[agent] = hist
+    ws.launching[agent] = true
+    try {
     const unfit = await (opts.preflight ?? (opts.spawnWake ? async () => null : defaultPreflight))(profile)
     if (unfit) {
       await recordFailure(agent, unfit, opts, now)
@@ -425,6 +432,7 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
       continue
     }
     if (isAsleep(agent, opts.stateRoot)) { skip('sleep flag'); continue } // set while the check above ran
+    if (ws.stopping[agent] || isStopped(readWakeRecord(agent, opts.stateRoot).hold, unreadIds(agent, opts.mailRoot))) { skip('just stopped'); continue }
     const session = randomUUID()
     if (profile === 'full') { // claimed before the start: a window that is typed in from here on is told so
       const c = claimLane(agent, { session, kind: 'round' }, { root: opts.stateRoot, now })
@@ -436,6 +444,7 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
     ws.running[agent] = started
     hist.push(now)
     patchWakeRecord(agent, { hold: undefined, run: { pid: started.pid ?? 0, startedAt: new Date(now).toISOString(), maxRunMs, profile, sessionId: started.wakeSession ?? null, log: started.wakeLog ?? null, ids, task } }, opts.stateRoot)
+    delete ws.launching[agent] // it can be seen, and stopped, from here on
     if ('on' in started && typeof started.on === 'function') {
       started.on('error', () => {})
       const limit = setTimeout(() => killTree(started), maxRunMs)
@@ -451,6 +460,7 @@ export async function wakeTick(ws: WakeState, opts: WakeOptions = {}, now = Date
       await recordEvent({ kind: 'agent.wake.alarm', source: 'daemon:wake', payload: { agent, wakes: hist.length, unread, task }, dedupKey: `agent.wake.alarm:${agent}:${now}` }, opts.exec).catch(() => {})
       await push(opts, `Bion: ${agent} woken ${hist.length} times`, `${agent} was woken ${hist.length} times in the last hour. Nothing is blocked.`, `notify:agent.wake.alarm:${agent}:${now}`)
     }
+    } finally { delete ws.launching[agent] }
   }
   return out
 }

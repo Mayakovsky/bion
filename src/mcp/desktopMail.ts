@@ -23,7 +23,7 @@ const SEND_MAIL_INPUT = {
   recipient: z
     .enum(['kov', 'kov2', 'kov3', 'kov4', 'desktop', 'desktop2', 'desktop3', 'desktop4'])
     .describe('Who receives this packet — "kov", "kov2" for FX Lab work, "kov3" for Northing work, or "kov4" for Emote Design Suite work.'),
-  intent: z.string().min(1).describe('One verb/opcode, e.g. "status", "review", "escalate".'),
+  intent: z.string().min(1).describe('One verb/opcode, e.g. "status", "review", "escalate". "stop" is enforced by the daemon: it ends the recipient\'s running round within seconds (own Kov only; an open window is not reached), requeues its task and reports back.'),
   refs: z.array(z.string()).optional().describe('Addresses of the truth: file paths, commit SHAs, task ids, diff ranges.'),
   fields: z.record(z.string(), z.string()).optional().describe('The minimal structured data needed to act.'),
   note: z.string().optional().describe('Optional terse note, hard-capped at ~20 words.'),

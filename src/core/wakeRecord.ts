@@ -26,7 +26,8 @@ export interface WakeHold {
   ids: string[]
   task: string | null
   at: string
-  by: 'session' | 'daemon'
+  /** `desk`: the agent was stopped (daemon/stop.ts). Only new mail ends that one; no task and no FAULT does. */
+  by: 'session' | 'daemon' | 'desk'
   /** The profile of the wake that left the work (daemon holds; absent before 21 Dec 2026, when they were narrow). */
   profile?: WakeProfile
   why: string
@@ -47,11 +48,25 @@ export interface TaskPark {
   /** Unread mail at park time: it does not unpark (a deferred packet is not news). */
   ids: string[]
 }
+/** A round ended by a stop packet, while the daemon is still dealing with it. */
+export interface RoundCut {
+  mail: string
+  at: string
+  task: string | null
+  session: string | null
+  log: string | null
+  startedAt: string
+  /** How many processes were in its tree. */
+  ended: number
+}
 export interface WakeRecord {
   run?: WakeRun
   hold?: WakeHold
   fail?: WakeFail
   parked?: Record<string, TaskPark>
+  cut?: RoundCut
+  /** Tasks a stop put back in the queue: the next poll claims them again. */
+  requeued?: string[]
 }
 
 const path = (agent: string, root?: string): string => join(stateDir(root), `${agent}.wake.json`)
@@ -156,6 +171,9 @@ export function parseUntil(s: string, now = Date.now()): Date {
   if (Number.isNaN(d.getTime())) throw new Error(`--until: "${s}" is neither HH:MM nor a date`)
   return d
 }
+
+/** The agent was stopped by its Desk and no mail has come since. */
+export const isStopped = (hold: WakeHold | undefined, ids: string[]): boolean => hold?.by === 'desk' && ids.every((id) => hold.ids.includes(id))
 
 /** True when everything pending now was already pending when the hold was set. New mail, or another task, ends it. */
 export function isHeld(hold: WakeHold | undefined, ids: string[], task: string | null): boolean {
