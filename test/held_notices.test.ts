@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { repoPath } from '../src/paths.js'
 import { DROP_AFTER_MS, FAULT_AFTER_MS, delivered, faultUndelivered, heldNotices, hold, redeliver, type Held } from '../src/notify/delivery.js'
 import { PushRefused } from '../src/notify/push.js'
+import { tick } from '../src/daemon/daemon.js'
 import { drainOutbox, enqueueOutbox, query, withTransaction, type NotifyInput } from '../src/index.js'
 
 // 24 Dec 2026: two reports sent behind a locked screen reached nobody's chat, and nothing said so.
@@ -66,6 +67,18 @@ describe('held notices', () => {
     expect(sent[0]!.message).toContain(h.id.slice(0, 8))
     expect(JSON.stringify(sent)).not.toContain('private')
     expect(heldNotices()[0]!.pushed?.by).toBe('fault') // the typed line is still owed
+  })
+
+  it('the daemon tick types what is held, and a slow screen does not hold up the tick', async () => {
+    hold(notice())
+    let finish = (): void => {}
+    const typeHeld = vi.fn(() => new Promise<{ ok: boolean; output: string }>((r) => { finish = () => r({ ok: true, output: 'sent' }) }))
+    const opts = { watchGit: false, watchTests: false, watchCI: false, heartbeatPath: join(root, 'hb.json'), typeHeld }
+    await tick(1, opts)
+    await tick(2, opts)
+    expect(typeHeld).toHaveBeenCalledTimes(1)
+    finish()
+    await vi.waitFor(() => expect(heldNotices()).toEqual([]))
   })
 
   it('only a pushed notice is ever dropped for age', async () => {
