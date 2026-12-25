@@ -2,8 +2,8 @@
 # This is the only signal that reaches Desktop (and Forces) at once; mail alone waits for a poll.
 # Called by `bion mail send` after EVERY content mail to desktop/desktop2/desktop3/desktop4. Retries until it sends;
 # exits 1 (loudly) if every attempt failed, so the sender knows Desktop was NOT told; exits 4 at once when the screen is locked or a
-# screensaver runs: Windows then refuses simulated keys ("Access is denied"), and the daemon types the line after the unlock
-# (src/notify/delivery.ts). -InputDesktop is for the test: the name to believe instead of asking Windows.
+# screensaver with sign-in runs: Windows then refuses simulated keys ("Access is denied"), and the daemon types the line after the unlock
+# (src/notify/delivery.ts). A plain screensaver is only burn protection: it is ended with a mouse movement and the line typed at once (Forces, 25 Dec 2026). -InputDesktop is for the test: the name to believe instead of asking Windows.
 # usage: powershell -NoProfile -ExecutionPolicy Bypass -STA -File live-notify.ps1 (-Text "<line>" | -TextFile <path>) [-Attempts 12] [-DelayMs 5000] [-Log <path>]
 param(
   [string]$Text = '',
@@ -42,6 +42,28 @@ function Get-InputDesktop {
   }
   return [BionDesk]::Name()
 }
+# Does ending the screensaver ask for a sign-in? The policy wins over the user's setting; anything unreadable counts as yes.
+function Test-SaverSecure {
+  if ($InputDesktop -or $env:BION_TEST_INPUT_DESKTOP) { return $env:BION_TEST_SAVER_SECURE -eq '1' }
+  try {
+    $policy = (Get-ItemProperty 'HKCU:\Software\Policies\Microsoft\Windows\Control Panel\Desktop' -ErrorAction SilentlyContinue).ScreenSaverIsSecure
+    if ($null -ne $policy) { return "$policy" -ne '0' }
+    return "$((Get-ItemProperty 'HKCU:\Control Panel\Desktop').ScreenSaverIsSecure)" -ne '0'
+  } catch { return $true }
+}
+# End a plain screensaver: move the mouse on its own desktop, where the input goes, until the normal desktop is back. No click, no key.
+function Stop-Saver {
+  if ($InputDesktop -or $env:BION_TEST_INPUT_DESKTOP) { return } # a test never touches the real screen
+  if (-not ('BionSaver' -as [type])) {
+    Add-Type 'using System; using System.Threading; using System.Runtime.InteropServices; public class BionSaver {
+      [DllImport("user32.dll", SetLastError=true)] static extern IntPtr OpenInputDesktop(uint f, bool i, uint a);
+      [DllImport("user32.dll", SetLastError=true)] static extern bool SetThreadDesktop(IntPtr h);
+      [DllImport("user32.dll")] static extern void mouse_event(uint f, int x, int y, uint d, UIntPtr e);
+      public static void Nudge() { var t = new Thread(() => { IntPtr h = OpenInputDesktop(0, false, 0x1FF); if (h == IntPtr.Zero || !SetThreadDesktop(h)) return;
+        for (int i = 0; i < 12; i++) { int d = i % 2 == 0 ? 1 : -1; mouse_event(1, 40 * d, 25 * d, 0, UIntPtr.Zero); Thread.Sleep(60); } }); t.Start(); t.Join(); } }'
+  }
+  for ($n = 0; $n -lt 3 -and (Get-InputDesktop) -eq 'Screen-saver'; $n++) { [BionSaver]::Nudge(); Start-Sleep -Milliseconds 700 }
+}
 # one typist at a time: two sends at once would paste into each other's line
 $turn = New-Object System.Threading.Mutex($false, 'Local\bion-live-notify')
 try { if (-not $turn.WaitOne(60000)) { Say "LIVE-NOTIFY FAILED: another notify is still typing, Desktop was NOT told: $Text"; exit 1 } } catch [System.Threading.AbandonedMutexException] {}
@@ -75,9 +97,12 @@ function Find-ByName($root, [string]$name, $ctype) {
   return $root.FindFirst($TS::Descendants, $and)
 }
 
+$ended = ''
 for ($i = 1; $i -le $Attempts; $i++) {
   $desk = Get-InputDesktop
-  if ($desk -ne 'Default') { $why = if ($desk -eq 'Screen-saver') { 'a screensaver runs' } else { 'the screen is locked' }; Say "LIVE-NOTIFY HELD: $why ($desk), Desktop was NOT told: $Text"; exit 4 }
+  $secure = $desk -eq 'Screen-saver' -and (Test-SaverSecure)
+  if ($desk -eq 'Screen-saver' -and -not $secure) { Stop-Saver; $desk = Get-InputDesktop; if ($desk -eq 'Default') { $ended = ', ended a screensaver first' } }
+  if ($desk -ne 'Default') { $why = if ($desk -eq 'Screen-saver') { if ($secure) { 'a screensaver with sign-in runs' } else { 'the screensaver did not end' } } else { 'the screen is locked' }; Say "LIVE-NOTIFY HELD: $why ($desk), Desktop was NOT told: $Text"; exit 4 }
   try {
     $win = Find-ClaudeWindow
     if (-not $win) { throw 'Claude window not found' }
@@ -102,10 +127,10 @@ for ($i = 1; $i -le $Attempts; $i++) {
     # proof: the Send button is gone or the box is empty once the message left
     $after = Find-ByName $win 'Send message' ([System.Windows.Automation.ControlType]::Button)
     if ($after -and $after.Current.IsEnabled) { throw 'Send button still active after click' }
-    Say "live-notify sent (attempt $i): $Text [into: $($win.Current.Name)]"
+    Say "live-notify sent (attempt $i$ended): $Text [into: $($win.Current.Name)]"
     exit 0
   } catch {
-    Say "live-notify attempt $i/$Attempts failed: $($_.Exception.Message)"
+    Say "live-notify attempt $i/$Attempts failed$($ended): $($_.Exception.Message)"
     if ($i -lt $Attempts) { Start-Sleep -Milliseconds $DelayMs }
   }
 }

@@ -180,4 +180,12 @@ describe.runIf(process.platform === 'win32')('live-notify.ps1', () => {
     expect(log()).toMatch(/LIVE-NOTIFY HELD/)
     expect(Date.now() - t0).toBeLessThan(20_000)
   })
+
+  it('waits behind a screensaver only when it asks for a sign-in; a plain one is to be ended', () => {
+    const run = (secure: string) => spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', repoPath('scripts', 'live-notify.ps1'), '-Text', '[test] never typed', '-InputDesktop', 'Screen-saver'], { encoding: 'utf8', env: { ...process.env, BION_TEST_SAVER_SECURE: secure } })
+    const signIn = run('1'), plain = run('0')
+    expect(signIn.stdout).toMatch(/HELD: a screensaver with sign-in runs/)
+    expect(plain.stdout).toMatch(/HELD: the screensaver did not end/) // the pretended one cannot end: it got as far as trying
+    expect([signIn.status, plain.status]).toEqual([4, 4])
+  })
 })
