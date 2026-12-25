@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url'
 import { resolve, dirname } from 'node:path'
-import { spawn, spawnSync } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { closePool } from '../db/pool.js'
 import { pointer, serialize, parse, validate } from '../comms/protocol.js'
@@ -9,7 +9,7 @@ import { DesktopAdapter } from '../adapters/desktop.js'
 import { isValidProjectName, listBox, RESERVED_BOX_NAMES } from '../mailbox/mailbox.js'
 import type { AgentAdapter, DispatchResult, PollResult } from '../adapters/types.js'
 import { claimTaskForMessage, closeTasksForReport, createDirectiveTask, reclaimTasks, DIRECTIVE_INTENTS, CLOSING_INTENTS } from '../core/directiveTasks.js'
-import { clearSleepFlag, patchState, readState, setSleepFlag, unreadCount } from '../core/agentState.js'
+import { clearSleepFlag, patchState, readState, setSleepFlag, stateDir, unreadCount } from '../core/agentState.js'
 import { waitForMail } from '../core/gate.js'
 import { pool } from '../db/pool.js'
 import { basename } from 'node:path'
@@ -17,6 +17,7 @@ import { deskFor } from '../core/hookPackets.js'
 import { patchWakeRecord, readWakeRecord } from '../core/wakeRecord.js'
 import { callerFromEnv, claimLane, tag, type Caller } from '../core/lane.js'
 import { pushForces } from '../notify/push.js'
+import { delivered, hold, patchHeld } from '../notify/delivery.js'
 
 // `bion mail send` / `bion mail poll` — CLI over the mailbox that already exists
 // (src/mailbox/mailbox.ts, src/adapters/*.ts). Same argv-parsing approach as `bion task`
@@ -236,10 +237,23 @@ export function formatPollResult(result: PollResult): string {
 
 const REPO_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
-/** Run scripts/live-notify.ps1 (types into the Claude Desktop prompt box and presses Send; retries; exit 1 = failed). */
+/** The command line that types `text`. It logs every attempt to .bion/state/live-notify.log unless `log` is false. */
+function notifyArgs(text: string, attempts: number, log = true): string[] {
+  return ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', resolve(REPO_DIR, 'scripts', 'live-notify.ps1'), '-Text', text, '-Attempts', String(attempts), ...(log ? ['-Log', resolve(stateDir(), 'live-notify.log')] : [])]
+}
+
+/** One try without blocking the caller's event loop: the daemon's retry of held notices, which logs for itself. */
+export function typeLine(text: string): Promise<{ ok: boolean; output: string }> {
+  if (process.env.BION_LIVE_NOTIFY === 'off') return Promise.resolve({ ok: false, output: 'live-notify is off (BION_LIVE_NOTIFY=off)' })
+  return new Promise((done) => {
+    execFile('powershell', notifyArgs(text, 1, false), { encoding: 'utf8', timeout: 100_000, windowsHide: true }, (err, stdout, stderr) => done({ ok: !err, output: `${stdout}${stderr}`.trim() || String(err ?? '') }))
+  })
+}
+
+/** Run scripts/live-notify.ps1 (types into the Claude Desktop prompt box and presses Send). Three tries: the daemon has the rest. */
 export function runLiveNotify(text: string): { ok: boolean; output: string; text: string } {
   if (process.env.BION_LIVE_NOTIFY === 'off') return { ok: true, output: 'live-notify skipped (BION_LIVE_NOTIFY=off)', text }
-  const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', resolve(REPO_DIR, 'scripts', 'live-notify.ps1'), '-Text', text], {
+  const r = spawnSync('powershell', notifyArgs(text, 3), {
     encoding: 'utf8',
     timeout: 180_000,
   })
@@ -287,18 +301,12 @@ export function liveNotifyLine(args: SendArgs, id: string): string | null {
   return `[${args.fields['sent-by'] ?? args.from}] mail ${id.slice(0, 8)} (${args.intent}): ${what}`
 }
 
-/** The phone push when the typed notify failed. In a daemon-launched round it always fails, so there the push is the normal
- *  signal and says so; the `done` that only closes the task after the report adds nothing and is not pushed. */
-export function undeliveredPush(args: Pick<SendArgs, 'from' | 'to' | 'intent'> & { fields?: Record<string, string> }, id: string, env: NodeJS.ProcessEnv = process.env): { title: string; message: string; priority: number; tags: string[] } | null {
+/** The phone push when the typed notify failed. Every content mail gets one, a closing `done` too: until 24 Dec 2026 a round's `done`
+ *  got none, so with the screen locked nobody was told of it at all. */
+export function undeliveredPush(args: Pick<SendArgs, 'from' | 'to' | 'intent'> & { fields?: Record<string, string> }, id: string, env: NodeJS.ProcessEnv = process.env): { title: string; message: string; priority: number; tags: string[] } {
   const what = `Mail ${id.slice(0, 8)} (${args.intent}) from ${args.fields?.['sent-by'] ?? args.from} is in the ${args.to} box`
   if (env.BION_WAKE !== 'full') return { title: `Bion: ${args.to} was not told`, message: `${what}; the typed notify failed.`, priority: 4, tags: ['bion', 'warning'] }
-  if (args.intent === 'done') return null
   return { title: `Bion: ${args.from} sent a ${args.intent}`, message: `${what}, from a session the daemon launched.`, priority: 4, tags: ['bion'] }
-}
-
-function liveNotifyFor(args: SendArgs, id: string) {
-  const line = liveNotifyLine(args, id)
-  return line ? runLiveNotify(line) : null
 }
 
 /** The lane lock: only the session that holds an implementer's lane may take its mail or send as it. A free lane is taken; a
@@ -329,15 +337,20 @@ export async function sendAndNotify(args: SendArgs): Promise<void> {
   // Desk 11 Dec spec: every content mail (report, answer, question, blocked, need, ready, done) to a Desktop identity is
   // followed at once by one live-notify (the only signal Desktop sees without polling). Part of the send; fails loudly.
   if (!result.deduped) {
-    const n = liveNotifyFor(args, result.message.id)
-    if (n) {
+    const id = result.message.id, line = liveNotifyLine(args, id)
+    if (line) {
+      // on disk before anything is typed: a sender that is cut off here still leaves the notice to the daemon
+      const pushKey = `notify:mail-undelivered:${id}`
+      hold({ id, from: args.from, to: args.to, intent: args.intent, line, at: new Date().toISOString(), pushKey, busyUntil: Date.now() + 4 * 60_000 })
+      const n = runLiveNotify(line)
       console.log(n.output)
-      if (!n.ok) {
-        console.error(`LIVE-NOTIFY FAILED for mail ${result.message.id}: the mail is in Desktop's box but Desktop was NOT told. Retry: bion mail notify --text "${n.text}"`)
+      if (n.ok) delivered(id)
+      else {
+        patchHeld(id, { busyUntil: undefined })
+        console.error(`LIVE-NOTIFY FAILED for mail ${id}: the mail is in Desktop's box but Desktop was NOT told yet. The phone push is queued and the daemon types the line as soon as it can. Do not send again.`)
         process.exitCode = 3
         // the second leg: ids only, never the note (the push leaves this machine)
-        const p = undeliveredPush(args, result.message.id)
-        if (p) await pushForces(p, `notify:mail-undelivered:${result.message.id}`)
+        await pushForces(undeliveredPush(args, id), pushKey)
       }
     }
   }
@@ -392,7 +405,7 @@ const isMain = !!process.argv[1] && resolve(process.argv[1]) === resolve(fileURL
 if (isMain) {
   main()
     .then(() => closePool())
-    .then(() => process.exit(0))
+    .then(() => process.exit()) // with process.exitCode: a plain exit(0) here hid every failed notify
     .catch((err) => {
       console.error('bion mail failed:', err.message)
       process.exit(1)

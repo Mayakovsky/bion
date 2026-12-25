@@ -5,6 +5,7 @@ import { isConsumed } from '../core/consumption.js'
 import { publishBodyToPath } from '../mailbox/mailbox.js'
 import { env } from '../env.js'
 import { notifyForces, type NotifyFn, type NotifyInput, type NotifyResult } from '../notify/ntfy.js'
+import { PushRefused, recordPush } from '../notify/push.js'
 
 // Transactional outbox. Callers write a state row AND an outbox entry in ONE
 // transaction (enqueueOutbox on the tx client); a drainer/reconciler performs the side effect and
@@ -95,8 +96,8 @@ async function ensurePublished(payload: PublishPayload): Promise<'published' | '
 /**
  * Drain pending entries. publish is claimed straight to 'done' then materialized (idempotent). notify
  * is claimed to 'sending', SENT, then marked 'done' — so a crash between the send and the mark leaves
- * the row 'sending' for the reconciler to re-send (at-least-once). A failure reverts to 'pending'; after a failed push the other
- * pushes wait for the next drain (they would fail too, each after a timeout), the mail still goes out, and the first error is thrown.
+ * the row 'sending' for the reconciler to re-send (at-least-once). A failure, or a refusal by ntfy, reverts to 'pending'; every
+ * outcome is logged (recordPush). After a failed push the other pushes wait for the next drain (they would fail too, each after a timeout; a 4xx is about that one push and holds up no other), the mail still goes out, and the first error is thrown.
  * On the session login a notify stays 'pending': the phone topic is the daemon's, and its next tick sends it. (Without this the
  * unset topic would read as a dry run and the push would be marked done, unsent.)
  */
@@ -106,7 +107,7 @@ export async function drainOutbox(deps: DrainDeps = {}): Promise<DrainResult> {
     `SELECT id, kind, payload, status, dedup_key, attempts FROM outbox WHERE status = 'pending' ORDER BY created`,
   )
   const out: DrainResult = { published: 0, notifications: [] }
-  let pushError: unknown
+  let pushError: unknown, down = false
 
   for (const e of pending.rows) {
     if (e.kind === 'publish') {
@@ -119,15 +120,20 @@ export async function drainOutbox(deps: DrainDeps = {}): Promise<DrainResult> {
         throw err
       }
     } else {
-      if (pushError !== undefined || (!deps.notify && env.onSessionLogin)) continue
+      if (down || (!deps.notify && env.onSessionLogin)) continue
       if (!(await claimSending(e.id))) continue
       try {
         const result = await notify(e.payload as NotifyPayload)
-        await markDone(e.id) // mark done ONLY after the send completes
+        if (!result.sent && !result.dryRun) throw new PushRefused(result.status)
+        await markDone(e.id) // mark done ONLY after ntfy took it
+        recordPush(e.dedup_key, e.payload as NotifyPayload, { result })
         out.notifications.push({ dedupKey: e.dedup_key, result })
       } catch (err) {
         await markPending(e.id) // send failed → retry next drain
-        pushError = err ?? new Error('push failed')
+        pushError ??= err ?? new Error('push failed')
+        const status = err instanceof PushRefused ? err.status ?? 0 : 0
+        down = !(status >= 400 && status < 500 && status !== 429)
+        recordPush(e.dedup_key, e.payload as NotifyPayload, { error: err })
       }
     }
   }
