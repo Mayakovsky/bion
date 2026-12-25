@@ -74,7 +74,7 @@ function Find-ByName($root, [string]$name, $ctype) {
 
 for ($i = 1; $i -le $Attempts; $i++) {
   $desk = Get-InputDesktop
-  if ($desk -ne 'Default') { Say "LIVE-NOTIFY HELD: the screen is locked or a screensaver runs (input desktop $desk), Desktop was NOT told: $Text"; exit 4 }
+  if ($desk -ne 'Default') { $why = if ($desk -eq 'Screen-saver') { 'a screensaver runs' } else { 'the screen is locked' }; Say "LIVE-NOTIFY HELD: $why (input desktop $desk), Desktop was NOT told: $Text"; exit 4 }
   try {
     $win = Find-ClaudeWindow
     if (-not $win) { throw 'Claude window not found' }

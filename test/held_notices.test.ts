@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { repoPath } from '../src/paths.js'
-import { DROP_AFTER_MS, FAULT_AFTER_MS, delivered, faultUndelivered, heldNotices, hold, redeliver, type Held } from '../src/notify/delivery.js'
+import { DROP_AFTER_MS, FAULT_AFTER_MS, adoptUnnoticed, delivered, faultUndelivered, heldNotices, hold, redeliver, type Held } from '../src/notify/delivery.js'
 import { PushRefused } from '../src/notify/push.js'
 import { tick } from '../src/daemon/daemon.js'
 import { drainOutbox, enqueueOutbox, query, withTransaction, type NotifyInput } from '../src/index.js'
@@ -91,6 +91,61 @@ describe('held notices', () => {
   })
 })
 
+describe('the backstop starts from the mailbox, whatever the cause', () => {
+  const t0 = Date.now(), late = t0 + FAULT_AFTER_MS + 60_000
+  const box = (): string => join(root, 'mail', 'desktop3', 'unread')
+  const packet = (intent: string, by: string | null, at = t0 + 1000): string => {
+    const f = `${randomUUID()}.md`
+    mkdirSync(box(), { recursive: true })
+    writeFileSync(join(box(), f), `@intent ${intent}\n${by ? `@field sent-by=${by}\n` : ''}@note private words\n`)
+    utimesSync(join(box(), f), at / 1000, at / 1000)
+    return f
+  }
+  const scan = (now: number) => adoptUnnoticed(['desktop3', 'desktop4'], { mailRoot: join(root, 'mail'), now })
+  const pushes: NotifyInput[] = []
+  const send = async (i: NotifyInput) => { pushes.push(i); return { sent: true, dryRun: false, status: 200 } }
+  beforeEach(() => { pushes.length = 0 })
+
+  it('a sender cut off before it left any notice: silent for 10 minutes, then one fault, and the typed line is owed', async () => {
+    scan(t0)
+    const f = packet('report', 'kov3/round abc')
+    expect(scan(t0 + FAULT_AFTER_MS - 1000)).toEqual([])
+    expect(scan(late)).toHaveLength(1)
+    expect(await faultUndelivered(send, undefined, late)).toHaveLength(1)
+    expect(scan(late + 60_000)).toEqual([])
+    expect(await faultUndelivered(send, undefined, late + 60_000)).toEqual([])
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0]!.message).toContain(f.slice(0, 8))
+    expect(JSON.stringify(pushes)).not.toContain('private')
+    const typed: string[] = []
+    await redeliver(async (t) => { typed.push(t); return { ok: true, output: 'sent' } }, undefined, late)
+    expect(typed[0]).toContain('private words')
+    expect(scan(late + 120_000)).toEqual([]) // delivered: never again
+  })
+
+  it('no fault for mail that was announced, read, older than the backstop, from the daemon, between Desks, or a status', () => {
+    packet('report', 'kov3/round old', t0 - 60_000)
+    scan(t0)
+    const told = packet('report', 'kov3/round abc'), read = packet('done', 'kov3/round abc')
+    hold(notice({ packet: told })); delivered(heldNotices()[0]!.id)
+    mkdirSync(join(root, 'mail', 'desktop3', 'read')); renameSync(join(box(), read), join(root, 'mail', 'desktop3', 'read', read))
+    packet('blocked', 'kov3/daemon'); packet('question', null); packet('status', 'kov3/round abc')
+    expect(scan(late)).toEqual([])
+  })
+
+  it('a held notice nobody can read faults once', async () => {
+    mkdirSync(join(root, 'held-notices'), { recursive: true })
+    writeFileSync(join(root, 'held-notices', 'feedbeef-1.json'), '{"id": "feed')
+    await faultUndelivered(send, undefined, Date.now())
+    expect(pushes).toEqual([])
+    await faultUndelivered(send, undefined, Date.now() + FAULT_AFTER_MS + 1000)
+    await faultUndelivered(send, undefined, Date.now() + FAULT_AFTER_MS + 61_000)
+    expect(pushes).toHaveLength(1)
+    expect(pushes[0]!.message).toContain('feedbeef')
+    expect(readdirSync(join(root, 'held-notices'))).toEqual(['feedbeef-1.json.broken'])
+  })
+})
+
 describe('the push leg says what became of it', () => {
   const queue = async (h: Held) => withTransaction((c) => enqueueOutbox({ kind: 'notify', dedupKey: h.pushKey, payload: { title: `T ${h.id}`, message: 'm', priority: 4, tags: ['bion'] } }, c))
   const row = async (h: Held) => (await query<{ status: string }>(`SELECT status FROM outbox WHERE dedup_key = $1`, [h.pushKey])).rows[0]!.status
@@ -121,6 +176,7 @@ describe.runIf(process.platform === 'win32')('live-notify.ps1', () => {
     const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', repoPath('scripts', 'live-notify.ps1'), '-Text', '[test] never typed', '-Log', join(root, 'live-notify.log'), '-InputDesktop', 'Winlogon'], { encoding: 'utf8' })
     expect(r.stdout).toMatch(/LIVE-NOTIFY HELD.*Winlogon.*never typed/)
     expect(r.status).toBe(4)
+    expect(r.stdout).toMatch(/the screen is locked/)
     expect(log()).toMatch(/LIVE-NOTIFY HELD/)
     expect(Date.now() - t0).toBeLessThan(20_000)
   })
