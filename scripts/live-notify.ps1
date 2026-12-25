@@ -25,10 +25,13 @@ if (-not $Text) { Say 'live-notify: no text'; exit 1 }
 # Windows session 0 (a task that runs "whether or not the user is logged on", and everything it starts) has no desktop: the
 # Claude window can never be found from there. Say so at once instead of 12 blind attempts; the phone push is the leg that works.
 if ([System.Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) { Say "LIVE-NOTIFY FAILED: session 0 has no desktop, Desktop was NOT told: $Text"; exit 1 }
-# The desktop that gets the keyboard now: 'Default' in normal use, 'Winlogon' (not even openable from here) behind the lock screen.
+# The desktop that gets the keyboard now: 'Default' in normal use, 'Screen-saver' under a screensaver. A locked PC shows 'Winlogon' (not even
+# openable from here) only for a moment: the lock screen's cover is a window on 'Default' (tested 25 Dec 2026), so LogonUI running in this session decides.
 function Get-InputDesktop {
   if ($InputDesktop) { return $InputDesktop }
   if ($env:BION_TEST_INPUT_DESKTOP) { return $env:BION_TEST_INPUT_DESKTOP } # a drill of the whole chain, without locking anyone's screen
+  $me = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+  if (Get-Process -Name LogonUI -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $me }) { return 'Winlogon' }
   if (-not ('BionDesk' -as [type])) {
     Add-Type 'using System; using System.Text; using System.Runtime.InteropServices; public class BionDesk {
       [DllImport("user32.dll", SetLastError=true)] static extern IntPtr OpenInputDesktop(uint f, bool i, uint a);
@@ -74,7 +77,7 @@ function Find-ByName($root, [string]$name, $ctype) {
 
 for ($i = 1; $i -le $Attempts; $i++) {
   $desk = Get-InputDesktop
-  if ($desk -ne 'Default') { $why = if ($desk -eq 'Screen-saver') { 'a screensaver runs' } else { 'the screen is locked' }; Say "LIVE-NOTIFY HELD: $why (input desktop $desk), Desktop was NOT told: $Text"; exit 4 }
+  if ($desk -ne 'Default') { $why = if ($desk -eq 'Screen-saver') { 'a screensaver runs' } else { 'the screen is locked' }; Say "LIVE-NOTIFY HELD: $why ($desk), Desktop was NOT told: $Text"; exit 4 }
   try {
     $win = Find-ClaudeWindow
     if (-not $win) { throw 'Claude window not found' }
