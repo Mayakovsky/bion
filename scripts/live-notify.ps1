@@ -1,14 +1,17 @@
 # live-notify.ps1: type a line into the Claude Desktop app's prompt box and press Send.
 # This is the only signal that reaches Desktop (and Forces) at once; mail alone waits for a poll.
 # Called by `bion mail send` after EVERY content mail to desktop/desktop2/desktop3/desktop4. Retries until it sends;
-# exits 1 (loudly) if every attempt failed, so the sender knows Desktop was NOT told.
+# exits 1 (loudly) if every attempt failed, so the sender knows Desktop was NOT told; exits 4 at once when the screen is locked or a
+# screensaver runs: Windows then refuses simulated keys ("Access is denied"), and the daemon types the line after the unlock
+# (src/notify/delivery.ts). -InputDesktop is for the test: the name to believe instead of asking Windows.
 # usage: powershell -NoProfile -ExecutionPolicy Bypass -STA -File live-notify.ps1 (-Text "<line>" | -TextFile <path>) [-Attempts 12] [-DelayMs 5000] [-Log <path>]
 param(
   [string]$Text = '',
   [string]$TextFile = '',
   [int]$Attempts = 12,
   [int]$DelayMs = 5000,
-  [string]$Log = ''
+  [string]$Log = '',
+  [string]$InputDesktop = ''
 )
 $ErrorActionPreference = 'Stop'
 function Say([string]$m) {
@@ -22,6 +25,23 @@ if (-not $Text) { Say 'live-notify: no text'; exit 1 }
 # Windows session 0 (a task that runs "whether or not the user is logged on", and everything it starts) has no desktop: the
 # Claude window can never be found from there. Say so at once instead of 12 blind attempts; the phone push is the leg that works.
 if ([System.Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) { Say "LIVE-NOTIFY FAILED: session 0 has no desktop, Desktop was NOT told: $Text"; exit 1 }
+# The desktop that gets the keyboard now: 'Default' in normal use, 'Winlogon' (not even openable from here) behind the lock screen.
+function Get-InputDesktop {
+  if ($InputDesktop) { return $InputDesktop }
+  if ($env:BION_TEST_INPUT_DESKTOP) { return $env:BION_TEST_INPUT_DESKTOP } # a drill of the whole chain, without locking anyone's screen
+  if (-not ('BionDesk' -as [type])) {
+    Add-Type 'using System; using System.Text; using System.Runtime.InteropServices; public class BionDesk {
+      [DllImport("user32.dll", SetLastError=true)] static extern IntPtr OpenInputDesktop(uint f, bool i, uint a);
+      [DllImport("user32.dll")] static extern bool CloseDesktop(IntPtr h);
+      [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool GetUserObjectInformationW(IntPtr h, int n, StringBuilder s, int l, out int r);
+      public static string Name() { IntPtr h = OpenInputDesktop(0, false, 1); if (h == IntPtr.Zero) return "Winlogon";
+        var s = new StringBuilder(256); int r; GetUserObjectInformationW(h, 2, s, 512, out r); CloseDesktop(h); return s.ToString(); } }'
+  }
+  return [BionDesk]::Name()
+}
+# one typist at a time: two sends at once would paste into each other's line
+$turn = New-Object System.Threading.Mutex($false, 'Local\bion-live-notify')
+try { if (-not $turn.WaitOne(60000)) { Say "LIVE-NOTIFY FAILED: another notify is still typing, Desktop was NOT told: $Text"; exit 1 } } catch [System.Threading.AbandonedMutexException] {}
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
 $AE = [System.Windows.Automation.AutomationElement]
 $TS = [System.Windows.Automation.TreeScope]
@@ -53,6 +73,8 @@ function Find-ByName($root, [string]$name, $ctype) {
 }
 
 for ($i = 1; $i -le $Attempts; $i++) {
+  $desk = Get-InputDesktop
+  if ($desk -ne 'Default') { Say "LIVE-NOTIFY HELD: the screen is locked or a screensaver runs (input desktop $desk), Desktop was NOT told: $Text"; exit 4 }
   try {
     $win = Find-ClaudeWindow
     if (-not $win) { throw 'Claude window not found' }
@@ -77,7 +99,7 @@ for ($i = 1; $i -le $Attempts; $i++) {
     # proof: the Send button is gone or the box is empty once the message left
     $after = Find-ByName $win 'Send message' ([System.Windows.Automation.ControlType]::Button)
     if ($after -and $after.Current.IsEnabled) { throw 'Send button still active after click' }
-    Say "live-notify sent (attempt $i): $Text"
+    Say "live-notify sent (attempt $i): $Text [into: $($win.Current.Name)]"
     exit 0
   } catch {
     Say "live-notify attempt $i/$Attempts failed: $($_.Exception.Message)"

@@ -75,7 +75,7 @@ export function fullWakePrompt(agent: string): string {
     `If you need an answer or a person, send \`bion mail send --from ${agent} --to ${deskFor(agent)} --intent question\` (or blocked) and stop. ` +
     `You may not push or use gh; when a directive approves one, ask the window for it: \`bion lane ask ${agent} --action "git push origin main" --in <repo> --why "<who approved it, and why>"\` (a gh command and restart-daemon work the same way), say so in your report, and go on. ` +
     `Only when a mail from your desk carries the field restart-grant=yes, a daemon restart needs no window: run \`bion lane restart ${agent} --grant <mail id>\` after your report; the daemon restarts itself once this round has ended. ` +
-    `Report as your rules say, then close each finished task with \`--intent done --field task=<task id>\`. If the typed notify fails, the phone push covers it: do not retry it. ` +
+    `Report as your rules say, then close each finished task with \`--intent done --field task=<task id>\`. If the typed notify fails, the phone push goes out and the daemon types the line later: do not send it again. ` +
     `Never restart the BionDaemon task (this session runs inside it) and never start another claude process. Poll once more before you finish.`
   )
 }

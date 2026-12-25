@@ -1,0 +1,127 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { repoPath } from '../src/paths.js'
+import { DROP_AFTER_MS, FAULT_AFTER_MS, delivered, faultUndelivered, heldNotices, hold, redeliver, type Held } from '../src/notify/delivery.js'
+import { PushRefused } from '../src/notify/push.js'
+import { tick } from '../src/daemon/daemon.js'
+import { drainOutbox, enqueueOutbox, query, withTransaction, type NotifyInput } from '../src/index.js'
+
+// 24 Dec 2026: two reports sent behind a locked screen reached nobody's chat, and nothing said so.
+let root = ''
+const log = (): string => (existsSync(join(root, 'live-notify.log')) ? readFileSync(join(root, 'live-notify.log'), 'utf8') : '')
+const notice = (over: Partial<Held> = {}): Held => {
+  const id = randomUUID()
+  return { id, from: 'kov3', to: 'desktop3', intent: 'report', line: `[kov3] mail ${id.slice(0, 8)} (report): private words`, at: new Date().toISOString(), pushKey: `notify:mail-undelivered:${id}`, ...over }
+}
+const locked = async () => ({ ok: false, output: 'LIVE-NOTIFY HELD: the screen is locked' })
+beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'bion-held-')); process.env.BION_STATE_DIR = root; vi.spyOn(console, 'log').mockImplementation(() => {}) })
+afterEach(() => { delete process.env.BION_STATE_DIR; vi.restoreAllMocks() })
+
+describe('held notices', () => {
+  it('locked for a while, then unlocked: kept through every try, said once, typed as one line, then gone', async () => {
+    const a = notice({ at: '2026-12-25T01:32:00.000Z' }), b = notice({ at: '2026-12-25T01:38:00.000Z', intent: 'done' })
+    hold(b); hold(a)
+    const now = Date.parse('2026-12-25T01:40:00Z')
+    for (let i = 0; i < 5; i++) expect(await redeliver(locked, undefined, now + i * 45_000)).toBe(0)
+    expect(heldNotices().map((h) => h.id)).toEqual([a.id, b.id])
+    expect(log().match(/still waiting/g)).toHaveLength(1)
+    const typed: string[] = []
+    const open = async (t: string) => { typed.push(t); return { ok: true, output: 'live-notify sent (attempt 1)' } }
+    expect(await redeliver(open, undefined, now + 600_000)).toBe(2)
+    expect(typed).toHaveLength(1)
+    expect(typed[0]).toContain(a.line)
+    expect(typed[0]).toContain(b.line)
+    expect(heldNotices()).toEqual([])
+    expect(await redeliver(open, undefined, now + 700_000)).toBe(0)
+    expect(typed).toHaveLength(1)
+  })
+
+  it('a notice its sender is still typing is left alone; a sender that died leaves it to the daemon; a crash of the typist loses nothing', async () => {
+    const now = Date.now()
+    hold(notice({ busyUntil: now + 60_000 }))
+    const type = vi.fn(async () => { throw new Error('powershell gone') })
+    await redeliver(type, undefined, now)
+    expect(type).not.toHaveBeenCalled()
+    await redeliver(type, undefined, now + 61_000)
+    expect(type).toHaveBeenCalledTimes(1)
+    expect(heldNotices()).toHaveLength(1)
+  })
+
+  it('neither leg through after 10 minutes: COMMS FAULT, tried until ntfy takes it, then quiet; ids only', async () => {
+    const h = notice(), t0 = Date.parse(h.at)
+    hold(h)
+    const sent: NotifyInput[] = []
+    let up = false
+    const send = async (i: NotifyInput) => { if (!up) throw new TypeError('fetch failed'); sent.push(i); return { sent: true, dryRun: false, status: 200 } }
+    expect(await faultUndelivered(send, undefined, t0 + FAULT_AFTER_MS - 1000)).toEqual([])
+    for (let i = 1; i <= 3; i++) await expect(faultUndelivered(send, undefined, t0 + FAULT_AFTER_MS + i * 60_000)).rejects.toThrow()
+    expect(log().match(/COMMS FAULT: neither/g)).toHaveLength(1)
+    up = true
+    expect(await faultUndelivered(send, undefined, t0 + FAULT_AFTER_MS + 300_000)).toHaveLength(1)
+    expect(await faultUndelivered(send, undefined, t0 + FAULT_AFTER_MS + 360_000)).toEqual([])
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.message).toContain(h.id.slice(0, 8))
+    expect(JSON.stringify(sent)).not.toContain('private')
+    expect(heldNotices()[0]!.pushed?.by).toBe('fault') // the typed line is still owed
+  })
+
+  it('the daemon tick types what is held, and a slow screen does not hold up the tick', async () => {
+    hold(notice())
+    let finish = (): void => {}
+    const typeHeld = vi.fn(() => new Promise<{ ok: boolean; output: string }>((r) => { finish = () => r({ ok: true, output: 'sent' }) }))
+    const opts = { watchGit: false, watchTests: false, watchCI: false, heartbeatPath: join(root, 'hb.json'), typeHeld }
+    await tick(1, opts)
+    await tick(2, opts)
+    expect(typeHeld).toHaveBeenCalledTimes(1)
+    finish()
+    await vi.waitFor(() => expect(heldNotices()).toEqual([]))
+  })
+
+  it('only a pushed notice is ever dropped for age', async () => {
+    const old = new Date(Date.now() - DROP_AFTER_MS - 60_000).toISOString()
+    const keep = notice({ at: old })
+    hold(keep); hold(notice({ at: old, pushed: { at: old, by: 'outbox' } }))
+    await redeliver(locked)
+    expect(heldNotices().map((h) => h.id)).toEqual([keep.id])
+    delivered(keep.id)
+  })
+})
+
+describe('the push leg says what became of it', () => {
+  const queue = async (h: Held) => withTransaction((c) => enqueueOutbox({ kind: 'notify', dedupKey: h.pushKey, payload: { title: `T ${h.id}`, message: 'm', priority: 4, tags: ['bion'] } }, c))
+  const row = async (h: Held) => (await query<{ status: string }>(`SELECT status FROM outbox WHERE dedup_key = $1`, [h.pushKey])).rows[0]!.status
+  const about = (h: Held) => log().split('\n').filter((l) => l.includes(h.id))
+
+  it('refused (403) is not done: kept, logged once, holds up no other push; accepted: logged with its status and marked on the notice', async () => {
+    const bad = notice(), good = notice()
+    hold(bad); hold(good); await queue(bad); await queue(good)
+    let fixed = false
+    const notify = async (i: NotifyInput) => (i.title.includes(bad.id) && !fixed ? { sent: false, dryRun: false, status: 403 } : { sent: true, dryRun: false, status: 200 })
+    for (let i = 0; i < 3; i++) await expect(drainOutbox({ notify })).rejects.toBeInstanceOf(PushRefused)
+    expect([await row(bad), await row(good)]).toEqual(['pending', 'done'])
+    expect(about(bad)).toHaveLength(1)
+    expect(about(bad)[0]).toMatch(/refused by ntfy \(403\), kept for retry/)
+    expect(about(good)[0]).toMatch(/sent \(200\)/)
+    expect(heldNotices().find((h) => h.id === good.id)!.pushed?.status).toBe(200)
+    expect(heldNotices().find((h) => h.id === bad.id)!.pushed).toBeUndefined()
+    fixed = true
+    await drainOutbox({ notify })
+    expect(await row(bad)).toBe('done')
+    expect(about(bad)[1]).toMatch(/sent \(200\)/)
+  })
+})
+
+describe.runIf(process.platform === 'win32')('live-notify.ps1', () => {
+  it('behind a locked screen it says so at once and exits 4, typing nothing', () => {
+    const t0 = Date.now()
+    const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', repoPath('scripts', 'live-notify.ps1'), '-Text', '[test] never typed', '-Log', join(root, 'live-notify.log'), '-InputDesktop', 'Winlogon'], { encoding: 'utf8' })
+    expect(r.stdout).toMatch(/LIVE-NOTIFY HELD.*Winlogon.*never typed/)
+    expect(r.status).toBe(4)
+    expect(log()).toMatch(/LIVE-NOTIFY HELD/)
+    expect(Date.now() - t0).toBeLessThan(20_000)
+  })
+})

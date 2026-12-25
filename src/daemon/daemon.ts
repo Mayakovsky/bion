@@ -23,6 +23,7 @@ import { restartTick } from './restart.js'
 import { stopTick } from './stop.js'
 import { liveWakeRun } from '../core/wakeRecord.js'
 import { pushForces, sendOrThrow } from '../notify/push.js'
+import { redeliver, type TypeLine } from '../notify/delivery.js'
 import type { NotifyFn } from '../notify/ntfy.js'
 
 // Persistent daemon — makes Bion a live process so the outbox, watchers, and (later)
@@ -63,6 +64,8 @@ export interface DaemonOptions {
   wake?: WakeOptions
   /** Wait for the network before the first push (waitForNetwork). Off unless given (tests); the real daemon passes {}. */
   network?: NetworkWait
+  /** Types a held notice into the Claude window (delivery.ts). Off unless given (tests); the real daemon passes typeLine. */
+  typeHeld?: TypeLine
   /** Push sender override for the startup path (tests). */
   notify?: NotifyFn
   /** Extension hook (Auto Mode / usage checks are wired in here in E3). */
@@ -78,6 +81,7 @@ const testPollState = createTestPollState()
 const ciPollState = createCIPollState()
 const kovWatchState = createKovWatchState()
 const wakeState = createWakeState()
+let typing = false
 function watchedRepos(): RepoRef[] {
   return discoverRepos(env.devRoot)
 }
@@ -101,6 +105,11 @@ export async function tick(n: number, opts: DaemonOptions = {}): Promise<Heartbe
     // a push that cannot go out stays pending and must not cost the tick its wakes; a lost database still fails the tick
     if (isConnectionError(err)) throw err
     console.error('[daemon] outbox drain failed, will retry (tick continues):', (err as Error).name)
+  }
+  // not awaited: the tick does not wait for the screen
+  if (opts.typeHeld && !typing) {
+    typing = true
+    void redeliver(opts.typeHeld).then((sent) => { if (sent) console.log(`[daemon] typed ${sent} held notice(s)`) }, (err) => console.error('[daemon] held notices failed, will retry:', (err as Error).message)).finally(() => { typing = false })
   }
   if (opts.watchGit ?? true) await pollGit(watchedRepos(), gitPollState)
   if ((opts.watchTests ?? true) || (opts.watchCI ?? true)) {
@@ -324,7 +333,8 @@ console.log('[daemon] module loaded, isMain=', isMain) // startup trace
 if (isMain) {
   // Real daemon: each tick also runs usage check + one Auto Mode step (default shadow: logs, no dispatch).
   const { autoTick } = await import('../auto/autoMode.js')
-  runDaemon({ network: {}, kovWatch: {}, wake: {}, onTick: () => autoTick({}) }).catch((err) => {
+  const { typeLine } = await import('../cli/mail.js')
+  runDaemon({ network: {}, kovWatch: {}, wake: {}, typeHeld: typeLine, onTick: () => autoTick({}) }).catch((err) => {
     console.error('[daemon] fatal:', err)
     process.exit(1)
   })

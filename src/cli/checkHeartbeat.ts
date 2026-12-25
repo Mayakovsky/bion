@@ -8,6 +8,7 @@ import { repoPath } from '../paths.js'
 import { isDaemonAlive, readHeartbeat, heartbeatPath } from '../daemon/heartbeat.js'
 import { notifyForces, type NotifyFn, type NotifyInput } from '../notify/ntfy.js'
 import { stateDir } from '../core/agentState.js'
+import { faultUndelivered } from '../notify/delivery.js'
 import { liveWakeRun, pidAlive } from '../core/wakeRecord.js'
 
 const execFileAsync = promisify(execFile)
@@ -399,8 +400,10 @@ if (isMain) {
             ? ' session=probe-failed'
             : ` boot=${new Date(r.session.bootMs).toISOString()} logon=${r.session.logonMs === null ? 'none' : new Date(r.session.logonMs).toISOString()}`
       console.log(`[check-heartbeat] ${r.outcome} (age=${r.ageMs === null ? 'n/a' : `${Math.round(r.ageMs / 1000)}s`})${r.restart ? ` restart=${r.restart.outcome} (${r.restart.why})` : ''}${sess}`)
-      process.exit(0)
     })
+    // a mail nobody was told about pages from here too: this check needs neither the daemon nor the database
+    .finally(() => faultUndelivered(notifyForces).then((lost) => { if (lost.length) console.log(`[check-heartbeat] comms fault: ${lost.length} notice(s) undelivered`) }, (err) => { console.error('comms fault push failed:', (err as Error).name) }))
+    .then(() => process.exit(0))
     .catch((err) => {
       console.error('bion check-heartbeat failed:', err.message)
       process.exit(1)
