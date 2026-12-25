@@ -17,7 +17,7 @@ import { deskFor } from '../core/hookPackets.js'
 import { patchWakeRecord, readWakeRecord } from '../core/wakeRecord.js'
 import { callerFromEnv, claimLane, tag, type Caller } from '../core/lane.js'
 import { pushForces } from '../notify/push.js'
-import { delivered, hold, patchHeld } from '../notify/delivery.js'
+import { NOTIFY_INTENTS, delivered, hold, patchHeld } from '../notify/delivery.js'
 
 // `bion mail send` / `bion mail poll` — CLI over the mailbox that already exists
 // (src/mailbox/mailbox.ts, src/adapters/*.ts). Same argv-parsing approach as `bion task`
@@ -290,7 +290,7 @@ export function liveNotifyTextDetached(line: string): void {
  * Desk 11 Dec notify spec (rule A): only content mails live-notify. 'done' added 12 Dec: completions went unseen. One notify per mail, carrying the mail's note.
  * Never for ack, status, hook or daemon packets, tests, or any "working"/"waiting" chatter.
  */
-export const NOTIFY_INTENTS = new Set(['report', 'answer', 'question', 'blocked', 'need', 'ready', 'done'])
+export { NOTIFY_INTENTS } // defined next to the backstop that enforces it (notify/delivery.ts)
 
 /** The live-notify line for a send, or null when it must not notify. */
 export function liveNotifyLine(args: SendArgs, id: string): string | null {
@@ -338,10 +338,11 @@ export async function sendAndNotify(args: SendArgs): Promise<void> {
   // followed at once by one live-notify (the only signal Desktop sees without polling). Part of the send; fails loudly.
   if (!result.deduped) {
     const id = result.message.id, line = liveNotifyLine(args, id)
-    if (line) {
+    if (line && process.env.BION_LIVE_NOTIFY === 'off') console.log('live-notify skipped (BION_LIVE_NOTIFY=off): nobody was told, the backstop will say so') // not put on record: "off" must not count as told
+    else if (line) {
       // on disk before anything is typed: a sender that is cut off here still leaves the notice to the daemon
       const pushKey = `notify:mail-undelivered:${id}`
-      hold({ id, from: args.from, to: args.to, intent: args.intent, line, at: new Date().toISOString(), pushKey, busyUntil: Date.now() + 4 * 60_000 })
+      hold({ id, from: args.from, to: args.to, intent: args.intent, line, at: new Date().toISOString(), pushKey, packet: basename(result.path), busyUntil: Date.now() + 4 * 60_000 })
       const n = runLiveNotify(line)
       console.log(n.output)
       if (n.ok) delivered(id)
@@ -362,7 +363,7 @@ async function main(): Promise<void> {
   if (cmd === 'send') {
     const args = parseSendArgs(rest), me = callerFromEnv()
     requireLane(args.from, `send as ${args.from}`, override, me)
-    if (me && (IMPLEMENTER_IDS as readonly string[]).includes(args.from)) args.fields = { ...args.fields, 'sent-by': tag(args.from, me), ...(override ? { override } : {}) }
+    if ((IMPLEMENTER_IDS as readonly string[]).includes(args.from)) args.fields = { ...args.fields, 'sent-by': me ? tag(args.from, me) : args.from, ...(override ? { override } : {}) }
     await sendAndNotify(args)
   } else if (cmd === 'peek') {
     // rule D (Desk 11 Dec): read unread mail WITHOUT consuming it, so a daemon-wake session that cannot do the work leaves it for the interactive session

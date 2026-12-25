@@ -119,7 +119,8 @@ A daemon that crashes is started again by its wrapper (`scripts/run-daemon.ps1`,
 checker (3 tries an hour). To keep it down on purpose: `Disable-ScheduledTask BionDaemon`.
 A phone push from a session is queued and the daemon sends it on its next tick; `.bion/state/live-notify.log` shows ntfy's answer.
 A content mail to a Desk is owed a typed line until it is typed (`src/notify/delivery.ts`, `.bion/state/held-notices/`): behind a locked
-screen nothing can be typed, so the daemon tries again every tick. Neither leg through after 10 minutes: the heartbeat checker pushes COMMS FAULT.
+screen or a screensaver nothing can be typed, so the daemon tries again every tick. Neither leg through after 10 minutes: the heartbeat checker pushes COMMS FAULT.
+The checker also looks at the Desk boxes themselves: a content packet unread for 10 minutes that no sender announced is held and faulted the same way, whatever the cause.
 
 Day-to-day CLIs (`tsx src/cli/*.ts`, wired as `pnpm` scripts): `status`, `task`, `mail`, `state`,
 `gate`, `cost`, `auto-report`, `check-heartbeat`. `scripts/install-bion-cli.sh` puts a `bion`

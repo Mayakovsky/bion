@@ -1,6 +1,8 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { stateDir } from '../core/agentState.js'
+import { parse } from '../comms/protocol.js'
+import { listBox } from '../mailbox/mailbox.js'
 import type { NotifyFn } from './ntfy.js'
 
 // Held notices (Desk directive c1fc3e6e, 24 Dec 2026). With the screen locked Windows refuses simulated keys, so the typed notify of a
@@ -10,6 +12,9 @@ import type { NotifyFn } from './ntfy.js'
 //   - the phone push is marked here only when ntfy accepted it (push.ts: recordPush);
 //   - a notice with neither after FAULT_AFTER_MS is a comms fault. The heartbeat checker says so (cli/checkHeartbeat.ts): it runs
 //     without the daemon and without the database, the two things that may be what broke.
+// The backstop (Desk directive d6901beb, 25 Dec 2026) starts from the mailbox, not from the sender: the same checker looks at every
+// content packet that lies unread in a Desk's box after FAULT_AFTER_MS. One that no sender ever put on the record (it was cut off, its
+// disk write failed, notifies were switched off) becomes a held notice there and then, and faults to the phone like any other.
 
 export const FAULT_AFTER_MS = 10 * 60_000
 /** Typing a line that was pushed long ago helps nobody. */
@@ -25,6 +30,8 @@ export interface Held {
   at: string
   /** Outbox key of its phone push. */
   pushKey: string
+  /** File name of its packet in the Desk's box: what the backstop looks up. */
+  packet?: string
   /** Someone is typing it until then (epoch ms); a sender that died leaves it to the daemon. */
   busyUntil?: number
   /** ntfy accepted a push about it. */
@@ -54,6 +61,70 @@ function write(h: Held, root?: string): void {
 
 export function hold(h: Held, root?: string): void {
   write(h, root)
+  if (h.packet) record(h.packet, root) // after the file: a packet on record without a notice would be the silent case
+}
+
+/** Packets whose notice was put on the record, one file name a line; the first line says since when. */
+const recordFile = (root?: string): string => join(stateDir(root), 'noticed-packets.log')
+function record(packet: string, root?: string): void {
+  mkdirSync(stateDir(root), { recursive: true })
+  if (!existsSync(recordFile(root))) appendFileSync(recordFile(root), `since ${new Date().toISOString()}\n`, 'utf8')
+  appendFileSync(recordFile(root), `${packet}\n`, 'utf8')
+}
+
+/** Content intents: a Desk is told of each such mail (Desk 11 Dec rule A; `done` added 12 Dec). */
+export const NOTIFY_INTENTS = new Set(['report', 'answer', 'question', 'blocked', 'need', 'ready', 'done'])
+
+/** Unread content packets that nobody ever owed a notice for, made into held notices. A read packet has reached its Desk. Left out by
+ *  rule: the daemon's own packets (`sent-by` .../daemon) and mail between Desks (no `sent-by`; every implementer's mail has one). */
+export function adoptUnnoticed(desks: readonly string[], opts: { root?: string; mailRoot?: string; now?: number } = {}): Held[] {
+  const { root, mailRoot, now = Date.now() } = opts
+  if (!existsSync(recordFile(root))) { // first run: older mail had other rules
+    mkdirSync(stateDir(root), { recursive: true })
+    appendFileSync(recordFile(root), `since ${new Date(now).toISOString()}\n`, 'utf8')
+    return []
+  }
+  const [head = '', ...lines] = readFileSync(recordFile(root), 'utf8').split('\n')
+  const since = Date.parse(head.replace('since ', '')) || 0
+  const known = new Set(lines)
+  const out: Held[] = []
+  for (const to of desks) for (const path of listBox(to, 'unread', mailRoot)) {
+    const packet = basename(path)
+    if (known.has(packet)) continue
+    try {
+      const at = statSync(path).mtimeMs
+      if (at < since || now - at <= FAULT_AFTER_MS) continue
+      let m: { intent: string; note?: string; fields: Record<string, string> }
+      try { m = parse(readFileSync(path, 'utf8')) } catch (err) {
+        if (!existsSync(path)) continue // its Desk read it just now
+        m = { intent: 'blocked', note: `a packet that cannot be read (${(err as Error).name})`, fields: { 'sent-by': 'unknown' } }
+      }
+      const by = m.fields['sent-by']
+      if (!NOTIFY_INTENTS.has(m.intent) || !by || by.endsWith('/daemon')) continue
+      const id = basename(packet, '.md')
+      const h: Held = { id, packet, from: by.split('/')[0]!, to, intent: m.intent, at: new Date(at).toISOString(), pushKey: `notify:packet-unnoticed:${id}`,
+        line: `[${by}] packet ${id.slice(0, 8)} (${m.intent}): ${(m.note ?? m.intent).replace(/[\r\n"]+/g, ' ').trim()}` }
+      hold(h, root)
+      noticeLog(`packet ${id.slice(0, 8)} (${m.intent}, ${by} to ${to}) was never announced by its sender: now held`, root)
+      out.push(h)
+    } catch (err) {
+      if (existsSync(path)) console.error(`backstop failed for packet ${packet} in ${to}'s box, trying again at the next check: ${(err as Error).message}`)
+    }
+  }
+  return out
+}
+
+/** Held files nobody can read, older than the fault time: their mail would otherwise wait in silence. Each is renamed, so it is said once. */
+function brokenNotices(root: string | undefined, now: number): string[] {
+  if (!existsSync(dir(root))) return []
+  return readdirSync(dir(root)).filter((f) => {
+    if (!f.endsWith('.json')) return false
+    try {
+      if (now - statSync(join(dir(root), f)).mtimeMs <= FAULT_AFTER_MS) return false
+      JSON.parse(readFileSync(join(dir(root), f), 'utf8'))
+      return false
+    } catch { return existsSync(join(dir(root), f)) }
+  })
 }
 
 export function heldNotices(root?: string): Held[] {
@@ -118,8 +189,9 @@ export async function redeliver(type: TypeLine, root?: string, now = Date.now())
 /** The loud end: a notice that neither leg delivered in FAULT_AFTER_MS is pushed as a comms fault, at every check until ntfy takes it. */
 export async function faultUndelivered(send: NotifyFn, root?: string, now = Date.now()): Promise<Held[]> {
   const lost = heldNotices(root).filter((h) => !h.pushed && now - new Date(h.at).getTime() > FAULT_AFTER_MS)
-  if (!lost.length) return []
-  const ids = lost.map((h) => `${h.id.slice(0, 8)} (${h.intent}, ${h.from} to ${h.to})`).join(', ')
+  const broken = brokenNotices(root, now)
+  if (!lost.length && !broken.length) return []
+  const ids = [...lost.map((h) => `${h.id.slice(0, 8)} (${h.intent}, ${h.from} to ${h.to})`), ...broken.map((f) => `${f.slice(0, 8)} (its notice file is broken)`)].join(', ')
   for (const h of lost) if (!h.faultAt) {
     noticeLog(`COMMS FAULT: neither the typed notify nor the phone push got through for mail ${h.id.slice(0, 8)}; still retrying both`, root)
     patchHeld(h.id, { faultAt: new Date(now).toISOString() }, root)
@@ -128,6 +200,7 @@ export async function faultUndelivered(send: NotifyFn, root?: string, now = Date
   const r = await send({ title: 'Bion COMMS FAULT', message: `Nobody was told about: ${ids}. The mail is in the box.`, priority: 5, tags: ['bion', 'warning'] })
   if (r.sent) {
     for (const h of lost) patchHeld(h.id, { pushed: { at: new Date(now).toISOString(), status: r.status, by: 'fault' } }, root)
+    for (const f of broken) renameSync(join(dir(root), f), join(dir(root), `${f}.broken`))
     noticeLog(`[ntfy] "Bion COMMS FAULT" sent (${r.status}) for ${ids}`, root)
   } else if (!r.dryRun) throw new Error(`ntfy refused the comms fault (${r.status}), trying again at the next check`)
   return lost
