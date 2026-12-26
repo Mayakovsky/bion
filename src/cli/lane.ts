@@ -17,9 +17,10 @@ import { IMPLEMENTER_IDS, requireLane, parseMailArgv, sendAndNotify, type SendAr
 //   ask <agent> --action "<command>" --why "<text>" [--in <folder>]   a round asks Forces, on his phone, for one push, gh command or restart-daemon
 //   phone <agent> <ask id>                           send an open request to Forces's phone again; a new one goes by itself
 //   restart <agent> --grant <mail id>                a daemon restart the desk granted (field restart-grant=yes): the daemon does it when no round runs
+//   withdraw <agent> <ask id> --result "<why>"       a round takes back an open request of its own agent; it can never approve one
 //   done|refuse <agent> <ask id> --result "<text>"   Forces answers in a window he opened himself; the desk is mailed
 
-const USAGE = `usage: bion lane status [agent] | take <agent> | release <agent> | ask <agent> --action "<git push ...|gh ...|restart-daemon>" --why "<text>" [--in <folder>] | phone <agent> <ask id> | restart <agent> --grant <mail id> | done <agent> <ask id> --result "<text>" | refuse <agent> <ask id> --result "<text>"`
+const USAGE = `usage: bion lane status [agent] | take <agent> | release <agent> | ask <agent> --action "<git push ...|gh ...|restart-daemon>" --why "<text>" [--in <folder>] | phone <agent> <ask id> | restart <agent> --grant <mail id> | withdraw <agent> <ask id> --result "<why>" | done <agent> <ask id> --result "<text>" | refuse <agent> <ask id> --result "<text>"`
 
 export interface LaneDeps {
   root?: string
@@ -125,6 +126,12 @@ async function main(): Promise<void> {
     requireLane(known(agent), 'restart the daemon', undefined, me)
     const r = await requestRestart(agent!, flags.grant, me ? tag(agent!, me) : `${agent}/shell`, pool())
     console.log(`restart asked on mail ${r.grant.slice(0, 8)}: the daemon starts no new round, waits for the running ones to end, then restarts and mails ${deskFor(agent!)}.`)
+  } else if (cmd === 'withdraw' && id) {
+    if (me?.kind === 'round' && process.env.BION_AGENT !== known(agent)) throw new Error("a round withdraws only its own agent's requests")
+    requireLane(known(agent), 'withdraw a request', undefined, me)
+    if (!flags.result || flags.result === 'true') throw new Error('--result is required')
+    closeAsk(agent!, id, 'refused', `Withdrawn by ${me ? tag(agent!, me) : `${agent}/shell`}: ${flags.result}`) // no mail: the round's report says it
+    console.log(`${id} withdrawn; nothing ran`)
   } else if ((cmd === 'done' || cmd === 'refuse') && id) console.log(await answerAsk(known(agent), id, cmd === 'done' ? 'done' : 'refused', flags.result ?? '', me))
   else throw new Error(USAGE)
 }
