@@ -94,7 +94,7 @@ describe('the net does not trust what it reads', () => {
   it('a box that is no folder rings; its own broken memory makes it ring again, never fall silent', async () => {
     mkdirSync(join(mailRoot, 'desktop3'), { recursive: true }); writeFileSync(join(mailRoot, 'desktop3', 'unread'), 'x')
     mail('desktop2', 'report', 'kov2/round x')
-    expect((await look(t0 + 11 * min)).map((s) => s.leg).sort()).toEqual(['round', 'unreadable'])
+    expect((await look(t0 + 11 * min)).map((s) => s.leg).sort()).toEqual(['mail', 'unreadable'])
     writeFileSync(join(root, 'stall.json'), '{"since"')
     expect(await look(t0 + 12 * min)).toHaveLength(2)
     expect(JSON.parse(readFileSync(join(root, 'stall.json'), 'utf8')).rung).toHaveLength(2)

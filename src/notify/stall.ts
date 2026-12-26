@@ -65,6 +65,7 @@ export function findStalls(since: number, o: StallOptions = {}): Stall[] {
     const add = (p: Packet, leg: Stall['leg'], who: string): void => {
       if (!out.some((s) => s.key === p.id)) out.push({ key: p.id, desk, who, leg, at: p.at, what: `${/^\w[\w-]*$/.test(p.intent) ? p.intent : 'unreadable mail'} ${p.id.slice(0, 8)}${p.by.endsWith('/daemon') ? ', sent by the daemon' : ''}` })
     }
+    for (const p of box.unread) if (open(p)) add(p, 'mail', p.agent || 'a sender that gives no name')
     for (const kov of KOVS.filter((k) => deskFor(k) === desk)) {
       const state = join(stateDir(root), `${kov}.json`)
       let working = !!liveWakeRun(kov, root, now)
@@ -73,7 +74,6 @@ export function findStalls(since: number, o: StallOptions = {}): Stall[] {
       const last = [...box.unread, ...box.read, ...box.flagged].filter((p) => p.agent === kov && mayWait(p.intent)).sort((a, b) => b.at - a.at)[0]
       if (last && open(last)) add(last, ASKS.has(last.intent) ? 'agent' : 'round', kov)
     }
-    for (const p of box.unread) if (open(p)) add(p, 'mail', p.agent || 'a sender that gives no name')
   }
   // what the other nets read: broken, it would say "nothing is waiting"
   let names: string[] = []
