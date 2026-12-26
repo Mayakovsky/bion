@@ -38,6 +38,8 @@ export interface Held {
   pushed?: { at: string; status?: number; by: 'outbox' | 'fault' }
   /** When the comms fault was first logged. */
   faultAt?: string
+  /** Typing keeps failing although the screen is open. `said`: the phone was told. */
+  blocked?: { since: string; draft: boolean; said?: boolean }
 }
 
 const dir = (root?: string): string => join(stateDir(root), 'held-notices')
@@ -180,7 +182,9 @@ export async function redeliver(type: TypeLine, root?: string, now = Date.now())
     lastWhy = ''
     return due.length
   }
-  for (const h of due) patchHeld(h.id, { busyUntil: undefined }, root)
+  // HELD is a lock, a sign-in or sleep: it ends by itself. Anything else can last until somebody does something (faultBlocked).
+  const waits = r.output.includes('LIVE-NOTIFY HELD'), draft = r.output.includes('prompt box has text')
+  for (const h of due) patchHeld(h.id, { busyUntil: undefined, blocked: waits ? undefined : { since: h.blocked?.since ?? new Date(now).toISOString(), draft, said: h.blocked?.said } }, root)
   if (why !== lastWhy) noticeLog(`${due.length} held notice(s) still waiting, retried every tick: ${why}`, root) // said once per reason
   lastWhy = why
   return 0
@@ -204,4 +208,22 @@ export async function faultUndelivered(send: NotifyFn, root?: string, now = Date
     noticeLog(`[ntfy] "Bion COMMS FAULT" sent (${r.status}) for ${ids}`, root)
   } else if (!r.dryRun) throw new Error(`ntfy refused the comms fault (${r.status}), trying again at the next check`)
   return lost
+}
+
+/** Lines that were pushed but cannot be typed although the screen is open: on 26 Dec 2026 two forgotten characters in the chat box kept every
+ *  line out for an hour, and only the log knew. The box may hold a draft of Forces's, so it is never cleared; the phone says it, once
+ *  until everything held is typed. */
+export async function faultBlocked(send: NotifyFn, root?: string, now = Date.now()): Promise<Held[]> {
+  const held = heldNotices(root).filter((h) => h.blocked)
+  const late = held.filter((h) => now - Date.parse(h.blocked!.since) > FAULT_AFTER_MS)
+  if (!late.length || held.some((h) => h.blocked!.said)) return []
+  const why = late.some((h) => h.blocked!.draft) ? 'The chat box in the Claude app holds unsent text. Send it or clear it, and they are typed within a minute.' : 'The Claude app cannot be typed into: is it open, on a conversation?'
+  const r = await send({ title: 'Bion COMMS FAULT', message: `${held.length} chat line(s) to the Desk cannot be typed. ${why} The mail itself is in the box.`, priority: 4, tags: ['bion', 'warning'] })
+  if (!r.sent) {
+    if (r.dryRun) return []
+    throw new Error(`ntfy refused the comms fault (${r.status}), trying again at the next check`)
+  }
+  for (const h of held) patchHeld(h.id, { blocked: { ...h.blocked!, said: true } }, root)
+  noticeLog(`COMMS FAULT: ${held.length} line(s) cannot be typed since ${late[0]!.blocked!.since}; the phone was told (${r.status})`, root)
+  return held
 }
