@@ -11,7 +11,7 @@ import type { Executor } from '../db/pool.js'
 import { repoRoot } from '../paths.js'
 
 // A daemon restart on Desktop's word alone (Forces, 21 Dec 2026: "daemon restarts no longer need my approval when Desktop has authorized
-// them"). Restarts only: a push, a gh command and a password rotation still go through the window (`bion lane ask`).
+// them"). Restarts only: a push or a gh command needs Forces's tap (`bion lane ask`), and so does a restart no mail grants.
 //
 //   1. Desktop's directive or answer carries `restart-grant=yes`. One mail is good for one restart.
 //   2. The round runs `bion lane restart <agent> --grant <mail id>`: that only writes the request, .bion/state/restart.json.
@@ -52,7 +52,7 @@ export async function checkGrant(agent: string, ref: string, exec: Executor): Pr
   const { id, sender, body } = rows[0]!, msg = parse(body)
   if (sender !== deskFor(agent)) throw new Error(`mail ${ref} is from ${sender}; only ${deskFor(agent)} can grant ${agent} a restart`)
   if (msg.intent !== 'answer' && !DIRECTIVE_INTENTS.has(msg.intent)) throw new Error(`mail ${ref} is a ${msg.intent}; a grant comes in a directive or an answer`)
-  if (msg.fields['restart-grant']?.toLowerCase() !== 'yes') throw new Error(`mail ${ref} has no field restart-grant=yes; ask the window instead: bion lane ask ${agent} --action restart-daemon`)
+  if (msg.fields['restart-grant']?.toLowerCase() !== 'yes') throw new Error(`mail ${ref} has no field restart-grant=yes; ask Forces instead: bion lane ask ${agent} --action restart-daemon`)
   if ((await exec.query(`SELECT 1 FROM events WHERE dedup_key = $1`, [usedKey(id)])).rows.length) throw new Error(`mail ${ref} was already used for a restart`)
   return id
 }
@@ -63,6 +63,17 @@ export async function requestRestart(agent: string, ref: string, by: string, exe
   const r: RestartRequest = { agent, grant: await checkGrant(agent, ref, exec), by, at: new Date().toISOString() }
   write(r, root)
   return r
+}
+
+/** Restarts Forces tapped YES for, in this process's memory: a restart.json written by hand names none of them. */
+const tapped = new Set<string>()
+/** The approvals loop's way in, after a YES on the phone. */
+export function restartOnTap(agent: string, askId: string, by: string, root?: string): void {
+  const waiting = readRestart(root)
+  if (waiting) throw new Error(`a restart is already waiting (asked by ${waiting.by} at ${waiting.at})`)
+  const grant = `phone:${askId}`
+  tapped.add(grant)
+  write({ agent, grant, by, at: new Date().toISOString() }, root)
 }
 
 export interface RestartDeps {
@@ -97,11 +108,11 @@ export async function restartTick(d: RestartDeps): Promise<boolean> {
     return false
   }
   if (r.launchedAt) {
-    if (d.startedAt > r.launchedAt) return end('report', 'Daemon restarted on your grant. See commit.', { result: 'restarted', commit: commit(), pid: String(process.pid), started: d.startedAt })
+    if (d.startedAt > r.launchedAt) return end('report', r.grant.startsWith('phone:') ? "Daemon restarted on Forces's tap. See commit." : 'Daemon restarted on your grant. See commit.', { result: 'restarted', commit: commit(), pid: String(process.pid), started: d.startedAt })
     if (now - new Date(r.launchedAt).getTime() < 5 * 60_000) return true
     return end('blocked', 'The granted daemon restart did not happen; the old daemon still runs.', { result: 'not restarted', log: '.bion/daemon/restart.log' })
   }
-  try { await checkGrant(r.agent, r.grant, d.exec) } catch (err) {
+  try { if (!tapped.has(r.grant)) await checkGrant(r.agent, r.grant, d.exec) } catch (err) {
     return end('blocked', 'Daemon restart refused. See reason.', { result: 'refused', reason: (err as Error).message })
   }
   const busy = d.running()

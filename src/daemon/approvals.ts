@@ -1,26 +1,31 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { parse as parseEnv } from 'dotenv'
 import { stateDir } from '../core/agentState.js'
 import { recordEvent } from '../core/events.js'
-import { APPROVAL_DRILL, badAction, closeAsk, openAsks, phoneable, readAsks, safeLine, setPhone, type Ask } from '../core/lane.js'
+import { APPROVAL_DRILL, badAction, closeAsk, openAsks, readAsks, RESTART_DAEMON, restartedSince, safeLine, setPhone, type Ask } from '../core/lane.js'
 import { follow, TIMES, type FollowTimes, type NtfyMessage, type Sink } from '../notify/mirror.js'
 import { notifyForces, type NotifyInput, type NotifyOptions, type NotifyResult } from '../notify/ntfy.js'
 import { logPush, pushForces } from '../notify/push.js'
 import { repoPath } from '../paths.js'
+import { restartOnTap } from './restart.js'
 import { defaultSend, FULL_WAKE_AGENTS } from './wake.js'
 
 // Approval by a tap on Forces's phone (Desk directive R19, 26 Dec 2026).
 //
-//   1. A round asks for a push (`bion lane ask`). The daemon works out what that push is now, commit and target, and sends it to the
-//      phone with two buttons. Each holds its own one-time token.
+// It is the only way a round reaches a person: nobody can type in a console the daemon opened. An ask that is not on the phone and not
+// about to be is a fault; the heartbeat checker rings for it (unanswerable, core/lane.ts), so that also works with the daemon down.
+//
+//   1. A round asks for a push, a gh command or a daemon restart (`bion lane ask`). The daemon sends it to the phone with two buttons,
+//      each with its own one-time token. For a push it first works out what that is now, commit and target. While a drill is open,
+//      an agent's other asks wait for it.
 //   2. The button makes the phone post its token to the approvals topic (BION_NTFY_APPROVALS in .env.local). Bion only ever reads that
 //      topic: no code here or elsewhere posts to it.
-//   3. The daemon follows the topic. YES runs the push that was shown, by commit id; if anything about it has changed since, nothing
-//      runs. NO refuses the ask. Either way both tokens are used up, the desk gets a mail and the phone gets the outcome.
+//   3. The daemon follows the topic. YES runs what was shown: a push by commit id, and if anything about it has changed since, nothing
+//      runs; a gh command word for word (what it names, a pull request say, can have changed); a restart once no round runs. NO refuses the ask. Either way both tokens are used up, the desk gets a mail and the phone gets the outcome.
 //   4. A used, expired or unknown token does nothing and raises a FAULT on the phone.
 //
 // The tokens are in this process's memory and in the message on the phone, nowhere else: not in a file, the database, a log or the
@@ -49,6 +54,10 @@ export interface ApprovalOptions {
   push?: Push
   mail?: typeof defaultSend
   record?: typeof recordEvent
+  /** Runs an approved gh command and returns its output; tests replace it. */
+  gh?: (args: string[], cwd: string) => Promise<string>
+  /** When this daemon started. */
+  startedAt?: string
 }
 
 // ---------- what a push is, exactly ----------
@@ -75,7 +84,8 @@ export async function planPush(action: string, cwd: string | null): Promise<Push
   const url = await tryGit(cwd, ['remote', 'get-url', '--push', remote])
   if (!url) throw new Error(`no remote ${remote} in ${cwd}`)
   const old = await tryGit(cwd, ['rev-parse', '--verify', '--quiet', `refs/remotes/${remote}/${branch}`])
-  if (old && (await tryGit(cwd, ['merge-base', '--is-ancestor', old, sha])) === null) throw new Error(`${sha.slice(0, 7)} does not build on ${remote}/${branch}`)
+  const there = !!old && (await tryGit(cwd, ['merge-base', '--is-ancestor', sha, old])) !== null // then the count below is 0
+  if (old && !there && (await tryGit(cwd, ['merge-base', '--is-ancestor', old, sha])) === null) throw new Error(`${sha.slice(0, 7)} does not build on ${remote}/${branch}`)
   return { remote, url, sha, branch, old, commits: old ? Number(await git(cwd, ['rev-list', '--count', `${old}..${sha}`])) : null, subject: safeLine(await git(cwd, ['log', '-1', '--format=%s', sha]), 100) }
 }
 /** Host and path only: a remote's address can hold a login. */
@@ -88,9 +98,36 @@ async function runPush(cwd: string, p: PushPlan): Promise<string> {
   return `Pushed ${p.old ? `${p.old.slice(0, 7)}..` : ''}${p.sha.slice(0, 7)} to ${p.remote}/${p.branch}${p.commits === null ? '' : `, ${p.commits} commits`}; checked on the remote.`
 }
 
+const THERE = 'Nothing to push: the remote already has this commit.'
+
+async function runGh(args: string[], cwd: string): Promise<string> {
+  const { stdout } = await exec('gh', args, { cwd, encoding: 'utf8', timeout: 10 * 60_000, windowsHide: true, maxBuffer: 1 << 24, env: { ...process.env, GH_PROMPT_DISABLED: '1' } })
+  return stdout.trim()
+}
+
+/** What a YES sets off. */
+type Plan = { kind: 'drill' } | { kind: 'restart' } | { kind: 'gh'; cwd: string } | { kind: 'push'; push: PushPlan }
+async function planFor(ask: Ask): Promise<Plan> {
+  if (ask.action === APPROVAL_DRILL) return { kind: 'drill' }
+  if (ask.action === RESTART_DAEMON) return { kind: 'restart' }
+  if (/^gh /.test(ask.action)) {
+    const bad = badAction(ask.action) ?? (ask.cwd && existsSync(ask.cwd) ? null : 'a gh command needs an existing folder (--in)')
+    if (bad) throw new Error(bad)
+    return { kind: 'gh', cwd: ask.cwd! }
+  }
+  return { kind: 'push', push: await planPush(ask.action, ask.cwd) }
+}
+function shown(ask: Ask, plan: Plan): { title: string; what: string } {
+  if (plan.kind === 'drill') return { title: `Test, please tap YES: ${ask.id}`, what: 'TEST. YES and NO both run nothing.' }
+  if (plan.kind === 'restart') return { title: `Approve restart? ${ask.id}`, what: 'YES restarts the Bion daemon on this PC, once no round is running.' }
+  if (plan.kind === 'gh') return { title: `Approve gh command? ${ask.id}`, what: `YES runs exactly: ${ask.action}\nin ${plan.cwd}` }
+  const p = plan.push
+  return { title: `Approve push? ${ask.id}`, what: `YES pushes ${p.commits === null ? '' : `${p.commits} commits, `}up to ${p.sha.slice(0, 7)} "${p.subject}", to ${p.branch} on ${where(p.url)}.` }
+}
+
 // ---------- the tokens ----------
 
-interface Offer { agent: string; ask: Ask; plan: PushPlan | null; expires: number; yes: string; no: string }
+interface Offer { agent: string; ask: Ask; plan: Plan; expires: number; yes: string; no: string }
 type Verdict = { offer: Offer; yes: boolean } | { refused: string; ask?: string }
 
 const hash = (s: string): string => createHash('sha256').update(s).digest('hex')
@@ -103,7 +140,7 @@ export class Offers {
   find(agent: string, id: string): Offer | undefined { return this.open.get(`${agent}/${id}`) }
   all(): Offer[] { return [...this.open.values()] }
   /** The two tokens. This is the only time they exist in the clear here. */
-  make(agent: string, ask: Ask, plan: PushPlan | null, expires: number): { yes: string; no: string } {
+  make(agent: string, ask: Ask, plan: Plan, expires: number): { yes: string; no: string } {
     const yes = randomBytes(32).toString('base64url'), no = randomBytes(32).toString('base64url')
     this.open.set(`${agent}/${ask.id}`, { agent, ask, plan, expires, yes: hash(yes), no: hash(no) })
     return { yes, no }
@@ -165,6 +202,7 @@ export async function runApprovals(o: ApprovalOptions): Promise<void> {
   const agents = o.agents ?? Object.keys(FULL_WAKE_AGENTS)
   const vars = o.vars ?? (() => parseEnv(readFileSync(repoPath('.env.local'))))
   const notify = o.notify ?? notifyForces, push: Push = o.push ?? pushForces, mail = o.mail ?? defaultSend, record = o.record ?? recordEvent
+  const gh = o.gh ?? runGh, startedAt = o.startedAt ?? new Date(Date.now() - process.uptime() * 1000).toISOString()
   const retryAt = new Map<string, number>()
   const stream: { stop?: AbortController } = {}
   let topic: string | null = null, ready = false, readAt = 0, saidNone = false
@@ -181,6 +219,13 @@ export async function runApprovals(o: ApprovalOptions): Promise<void> {
   const tell = (title: string, message: string, key: string, priority = 4): Promise<void> => push({ title, message, priority, tags: ['bion', ...(priority > 4 ? ['warning'] : [])] }, `approval:${key}`)
   const mailDesk = (offer: Offer, outcome: string, result: string): Promise<void> =>
     mail(offer.agent, 'report', `Phone answer to ${offer.ask.id}: ${outcome}. See result.`, { request: `${offer.ask.id}: ${offer.ask.action}`, outcome, result, 'asked-by': offer.ask.from }).catch(problem('mail'))
+
+  /** Closed without a tap: what it asks for is so already. */
+  const already = async (agent: string, ask: Ask, why: string): Promise<void> => {
+    closeAsk(agent, ask.id, 'done', why, root)
+    await log(ask.id, `closed without a tap: ${why}`)
+    await mail(agent, 'report', `${ask.id} is closed; nothing was left to do. See result.`, { request: `${ask.id}: ${ask.action}`, outcome: 'done', result: why }).catch(problem('mail'))
+  }
 
   const act = async (m: NtfyMessage): Promise<void> => {
     const v = offers.take(m.message ?? '', m.time * 1000, Date.now())
@@ -200,11 +245,15 @@ export async function runApprovals(o: ApprovalOptions): Promise<void> {
     let result: string
     try {
       if (now?.status !== 'open' || now.action !== ask.action || now.cwd !== ask.cwd) throw new Error('the request was closed or changed after it was sent to the phone')
-      if (!plan) result = 'Drill passed: the tap came back and was accepted. Nothing was run.'
+      if (plan.kind === 'drill') result = 'Drill passed: the tap came back and was accepted. Nothing was run.'
+      else if (plan.kind === 'restart') {
+        restartOnTap(agent, ask.id, ask.from, root)
+        result = 'The daemon restarts as soon as no round is running; a mail follows.'
+      } else if (plan.kind === 'gh') result = `gh ran without an error. Its last words: ${safeLine((await gh(ask.action.split(/ +/).slice(1), plan.cwd)).slice(-300), 300) || '(none)'}`
       else {
-        const p = await planPush(ask.action, ask.cwd)
-        if (p.sha !== plan.sha || p.branch !== plan.branch || p.url !== plan.url) throw new Error('the commit or its target changed after it was sent to the phone')
-        result = await runPush(ask.cwd!, plan)
+        const p = await planPush(ask.action, ask.cwd), was = plan.push
+        if (p.sha !== was.sha || p.branch !== was.branch || p.url !== was.url) throw new Error('the commit or its target changed after it was sent to the phone')
+        result = p.commits === 0 ? THERE : await runPush(ask.cwd!, p)
       }
     } catch (err) {
       const said = yes ? 'YES' : 'NO'
@@ -222,24 +271,22 @@ export async function runApprovals(o: ApprovalOptions): Promise<void> {
   }
 
   const offer = async (agent: string, ask: Ask, url: string): Promise<void> => {
-    const key = `${agent}/${ask.id}`, drill = ask.action === APPROVAL_DRILL
+    const key = `${agent}/${ask.id}`
     if ((retryAt.get(key) ?? 0) > Date.now()) return
-    let plan: PushPlan | null = null
-    if (!drill) {
-      try { plan = await planPush(ask.action, ask.cwd) } catch (err) {
-        const why = safeLine((err as Error).message, 300)
-        setPhone(agent, ask.id, 'spent', root)
-        await log(ask.id, `not sent to the phone: ${why}`)
-        return mail(agent, 'report', `${ask.id} cannot go to the phone. See result.`, { request: `${ask.id}: ${ask.action}`, outcome: 'not offered', result: `${why}. It still waits in the window.` }).catch(problem('mail'))
-      }
+    if (restartedSince(ask, startedAt)) return already(agent, ask, `The daemon has restarted since this was asked (at ${startedAt}).`)
+    let plan: Plan
+    try { plan = await planFor(ask) } catch (err) {
+      const why = safeLine((err as Error).message, 300)
+      setPhone(agent, ask.id, 'spent', root)
+      await log(ask.id, `FAULT: not sent to the phone: ${why}`)
+      return mail(agent, 'blocked', `${ask.id} cannot go to the phone, so nobody can answer it. See result.`, { request: `${ask.id}: ${ask.action}`, outcome: 'not offered', result: why }).catch(problem('mail'))
     }
+    if (plan.kind === 'push' && plan.push.commits === 0) return already(agent, ask, THERE)
     const expires = Date.now() + (o.offerMs ?? OFFER_MS), until = new Date(expires).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
     // ours first, the asker's words last and named as such
-    const what = plan
-      ? `YES pushes ${plan.commits === null ? '' : `${plan.commits} commits, `}up to ${plan.sha.slice(0, 7)} "${plan.subject}", to ${plan.branch} on ${where(plan.url)}.`
-      : 'TEST. YES and NO both run nothing.'
+    const { title, what } = shown(ask, plan)
     const t = offers.make(agent, ask, plan, expires), made = offers.find(agent, ask.id)!
-    const input: NotifyInput = { title: plan ? `Approve push? ${ask.id}` : `Test, please tap YES: ${ask.id}`, message: `${what}\nGood until ${until}.\n${agent} says: ${safeLine(ask.why, 600)}`, priority: 5, tags: ['bion', 'question'] }
+    const input: NotifyInput = { title, message: `${what}\nGood until ${until}.\n${agent} says: ${safeLine(ask.why, 600)}`, priority: 5, tags: ['bion', 'question'] }
     const button = (label: string, body: string) => ({ action: 'http' as const, label, url, method: 'POST' as const, body, clear: true })
     let r: NotifyResult | null = null
     try { r = await notify(input, { actions: [button('YES', t.yes), button('NO', t.no)] }) } catch (err) { problem('push')(err) }
@@ -251,7 +298,7 @@ export async function runApprovals(o: ApprovalOptions): Promise<void> {
     }
     logPush(input, `sent (${r.status})`, root)
     setPhone(agent, ask.id, 'offered', root)
-    await log(ask.id, `on the phone until ${new Date(expires).toISOString()}: ${plan ? `${ask.action} = ${plan.sha.slice(0, 12)} to ${plan.remote}/${plan.branch}` : ask.action}`)
+    await log(ask.id, `on the phone until ${new Date(expires).toISOString()}: ${plan.kind === 'push' ? `${ask.action} = ${plan.push.sha.slice(0, 12)} to ${plan.push.remote}/${plan.push.branch}` : ask.action}`)
   }
 
   const look = async (): Promise<void> => {
@@ -282,8 +329,10 @@ export async function runApprovals(o: ApprovalOptions): Promise<void> {
       await log(x.ask.id, 'expired without a tap')
       await mailDesk(x, 'expired', `No tap in time. Nothing ran. To send it again: bion lane phone ${x.agent} ${x.ask.id}`)
     }
-    for (const agent of agents) for (const a of openAsks(agent, root)) {
-      if (phoneable(a.action) && (a.phone === 'wanted' || a.phone === 'offered') && !offers.find(agent, a.id)) await offer(agent, a, topic)
+    for (const agent of agents) {
+      const open = openAsks(agent, root), drills = open.filter((a) => a.action === APPROVAL_DRILL)
+      // no `phone` yet: asked for a window before this existed; it goes to the phone like the rest
+      for (const a of drills.length ? drills : open) if ((!a.phone || a.phone === 'wanted' || a.phone === 'offered') && !offers.find(agent, a.id)) await offer(agent, a, topic)
     }
   }
 

@@ -5,8 +5,10 @@ import type { AddressInfo } from 'node:net'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { addAsk, closeAsk, readAsks, setPhone } from '../src/core/lane.js'
+import { addAsk, closeAsk, readAsks, setPhone, unanswerable } from '../src/core/lane.js'
 import { approvalsTopic, planPush, runApprovals, type ApprovalOptions } from '../src/daemon/approvals.js'
+import { readRestart, restartTick } from '../src/daemon/restart.js'
+import { faultUnanswerable } from '../src/notify/askFault.js'
 import { notifyForces, type NotifyInput, type NtfyAction } from '../src/notify/ntfy.js'
 
 // The whole way, on a stand-in for ntfy: the message with its buttons, the phone's own request, and a real push to a bare repo.
@@ -173,6 +175,75 @@ describe('a tap on the phone', () => {
   })
 })
 
+/** An ask as rounds filed them before the phone existed. */
+const old = (id: string, action: string, at = '2026-12-25T01:00:00.000Z') => ({ id, action, cwd: repo, why: 'w', from: 'kov3/round x', at, status: 'open' })
+const file = (...asks: unknown[]): void => writeFileSync(join(root, 'kov3.asks.json'), JSON.stringify(asks))
+
+describe('every ask that needs a person', () => {
+  it('a gh command is shown whole and runs word for word on YES, never on NO', async () => {
+    const ran: unknown[] = [], gh = async (...x: unknown[]) => { ran.push(x); return 'all green' }
+    const a = ask('gh run watch 12 --exit-status'), b = ask('gh pr merge 5 --squash')
+    start({ gh })
+    await until(() => offers.length === 2)
+    expect(offers[0]!.input.message).toContain('YES runs exactly: gh run watch 12 --exit-status\nin ')
+    await tap('YES', 0); await tap('NO', 1)
+    await until(() => mails.length === 2)
+    expect(ran).toEqual([[['run', 'watch', '12', '--exit-status'], repo]])
+    expect(get(a.id)).toMatchObject({ status: 'done', result: expect.stringMatching(/all green/) })
+    expect(get(b.id).status).toBe('refused')
+  })
+  it('a restart runs on the tap, without a mail grant; a restart file nobody tapped for is refused', async () => {
+    const a = ask('restart-daemon'), sent: Record<string, string>[] = []
+    let launched = 0
+    const tick = (running: string[] = []) => restartTick({ exec: { query: async () => ({ rows: [] }) } as never, startedAt: '2026-01-01T00:00:00.000Z', running: () => running, root, launch: async () => { launched++ }, send: async (_a, _i, _n, f) => { sent.push(f) } })
+    start({ startedAt: '2026-01-01T00:00:00.000Z' })
+    await until(() => offers.length === 1)
+    expect(readRestart(root)).toBeNull()
+    await tap('YES')
+    await until(() => get(a.id).status === 'done')
+    await tick(['kov2']).catch(() => {})
+    expect(launched).toBe(0)
+    await tick().catch(() => {})
+    expect(launched).toBe(1)
+    writeFileSync(join(root, 'restart.json'), JSON.stringify({ agent: 'kov3', grant: 'phone:ask-forged', by: 'x', at: '2026-12-26T00:00:00.000Z' }))
+    await tick()
+    expect(launched).toBe(1)
+    expect(sent.at(-1)).toMatchObject({ result: 'refused' })
+  })
+  it('old window asks go to the phone too, after the drill; a restart that has happened and a push that is up are closed', async () => {
+    const up = remoteHead()
+    file(old('ask-push', 'git push origin main'), old('ask-up', `git push origin ${up}:main`), old('ask-rest', 'restart-daemon'), old('ask-drill', 'approval-drill'))
+    start()
+    await until(() => offers.length === 1)
+    await new Promise((r) => setTimeout(r, 100))
+    expect(offers.map((x) => x.input.title)).toEqual(['Test, please tap YES: ask-drill'])
+    await tap('YES')
+    await until(() => offers.length === 2 && get('ask-up').status === 'done' && get('ask-rest').status === 'done')
+    expect(offers[1]!.input.title).toBe('Approve push? ask-push')
+    expect(remoteHead()).toBe(up)
+  })
+  it('one nobody can answer rings once, and again only after it was sent anew in vain', async () => {
+    const rung: string[] = [], send = async (i: NotifyInput) => { rung.push(i.message); return { sent: true, dryRun: false, status: 200 } }
+    const now = Date.parse('2026-12-25T02:00:00Z'), o = { root, now, startedAt: '2026-12-25T01:30:00.000Z' }
+    file(old('ask-old', 'git push origin main'), old('ask-new', 'gh run list', '2026-12-25T01:55:00.000Z'), old('ask-rest', 'restart-daemon'))
+    await expect(faultUnanswerable(async () => ({ sent: false, dryRun: false, status: 429 }), o)).rejects.toThrow(/429/)
+    expect(await faultUnanswerable(send, o)).toEqual(['ask-old'])
+    expect(await faultUnanswerable(send, o)).toEqual([])
+    expect(rung[0]).toMatch(/ask-old \(kov3, git push: never reached the phone\)/)
+    setPhone('kov3', 'ask-old', 'offered', root)
+    expect(await faultUnanswerable(send, o)).toEqual([])
+    setPhone('kov3', 'ask-old', 'expired', root)
+    expect(await faultUnanswerable(send, o)).toEqual(['ask-old'])
+    expect(rung).toHaveLength(2)
+  })
+  it('waiting for a drill that is on the phone is no fault; for one that is not, it is', () => {
+    file(old('ask-push', 'git push origin main'), { ...old('ask-drill', 'approval-drill'), phone: 'offered' })
+    expect(unanswerable('kov3', { root })).toEqual([])
+    setPhone('kov3', 'ask-drill', 'expired', root)
+    expect(unanswerable('kov3', { root }).map((a) => a.id)).toEqual(['ask-push', 'ask-drill'])
+  })
+})
+
 describe('what goes to the phone', () => {
   it('is only a push of one commit to one branch that builds on what is there', async () => {
     const sha = git(repo, 'rev-parse', 'HEAD')
@@ -182,10 +253,11 @@ describe('what goes to the phone', () => {
     git(repo, 'checkout', '-q', '--orphan', 'other'); git(repo, 'commit', '-q', '-m', 'other')
     await expect(planPush('git push origin other:main', repo)).rejects.toThrow(/does not build on/)
   })
-  it('asks made before this existed, and gh or restarts, stay in the window', () => {
-    expect(ask('gh run watch').phone).toBeUndefined()
-    expect(ask('restart-daemon').phone).toBeUndefined()
-    expect(ask().phone).toBe('wanted')
+  it('is every kind of ask; one whose offer is over is sent anew when asked again', () => {
+    for (const a of ['gh run watch', 'restart-daemon', 'approval-drill', 'git push origin main']) expect(ask(a).phone).toBe('wanted')
+    const a = ask(); setPhone('kov3', a.id, 'expired', root)
+    expect(ask()).toMatchObject({ id: a.id, phone: 'wanted' })
+    expect(get(a.id).phone).toBe('wanted')
   })
   it('the topic must be long and its own', () => {
     expect(approvalsTopic({ BION_NTFY_APPROVALS: url })).toBe(url)
