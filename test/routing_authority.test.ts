@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { KovAdapter, writePacket, query, sha256 } from '../src/index.js'
+import { writePacket } from '../src/mailbox/mailbox.js'
+import { KovAdapter, query, sha256 } from '../src/index.js'
 
 // Gate B: a forged/unmatched packet is refused (inv 12). The DB is routing authority;
 // a file with no matching UNCONSUMED row cannot dispatch the agent.
@@ -36,7 +37,7 @@ describe('DB-as-routing-authority refuses unmatched/forged packets', () => {
     const disp = await kov.dispatch({
       sender: 'desktop',
       recipient: 'kov',
-      body: `legit ${randomUUID()}`,
+      body: `@intent status\n@field legit=${randomUUID()}`,
       origin: 'desktop',
     })
     // Attacker rewrites the on-disk packet after it was registered.

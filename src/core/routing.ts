@@ -5,7 +5,9 @@ import { enqueueOutbox, notifyDurably } from '../db/outbox.js'
 import { mailboxRoot } from '../mailbox/mailbox.js'
 import { send } from './send.js'
 import { recordDesktopCostSafely } from '../cost/desktopCollector.js'
+import { policyOfBody } from '../comms/policy.js'
 import { isPointer, parse } from '../comms/protocol.js'
+import type pg from 'pg'
 import type { NotifyFn } from '../notify/ntfy.js'
 import type { Message } from './types.js'
 
@@ -30,6 +32,18 @@ export interface RouteResult {
   finalPath: string
 }
 
+// This file is the one door to a mailbox: every packet in Bion passes enqueuePacket, which refuses one that is in no class of the policy
+// table (comms/policy.ts). test/policy.test.ts fails when another module writes a message row, a publish intent or a mail file.
+
+/** The message row and its publish intent, in the caller's transaction. */
+export async function enqueuePacket(client: pg.PoolClient, input: RouteInput): Promise<RouteResult> {
+  policyOfBody(input.body)
+  const finalPath = join(mailboxRoot(input.mailRoot), input.recipient, ...(input.project ? [input.project] : []), 'unread', `${randomUUID()}.md`)
+  const { message, deduped } = await send({ sender: input.sender, recipient: input.recipient, thread: input.thread, type: input.type, summary: input.summary, body: input.body, bodyPath: finalPath, origin: input.origin, project: input.project }, client)
+  if (!deduped) await enqueueOutbox({ kind: 'publish', dedupKey: `publish:${message.id}`, payload: { messageId: message.id, finalPath, body: input.body } }, client)
+  return { message, deduped, finalPath }
+}
+
 /**
  * Route a packet durably: commit the authoritative `messages` row AND its publish-outbox entry in
  * ONE transaction, then let the drainer materialize the file. Two guarantees fall out:
@@ -38,37 +52,8 @@ export interface RouteResult {
  * This does NOT publish; callers drain (immediately in-process, or via the reconciler on restart).
  */
 export async function routePacket(input: RouteInput): Promise<RouteResult> {
-  const filename = `${randomUUID()}.md`
-  const finalPath = input.project
-    ? join(mailboxRoot(input.mailRoot), input.recipient, input.project, 'unread', filename)
-    : join(mailboxRoot(input.mailRoot), input.recipient, 'unread', filename)
-  const result = await withTransaction(async (client) => {
-    const { message, deduped } = await send(
-      {
-        sender: input.sender,
-        recipient: input.recipient,
-        thread: input.thread,
-        type: input.type,
-        summary: input.summary,
-        body: input.body,
-        bodyPath: finalPath,
-        origin: input.origin,
-        project: input.project,
-      },
-      client,
-    )
-    if (!deduped) {
-      await enqueueOutbox(
-        {
-          kind: 'publish',
-          dedupKey: `publish:${message.id}`,
-          payload: { messageId: message.id, finalPath, body: input.body },
-        },
-        client,
-      )
-    }
-    return { message, deduped, finalPath }
-  })
+  policyOfBody(input.body)
+  const result = await withTransaction((client) => enqueuePacket(client, input))
 
   // Best-effort, OUTSIDE the transaction and on the runtime pool, not the checked-out client:
   // a cost-estimate failure must never roll back or block the actual dispatch.

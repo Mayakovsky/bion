@@ -251,7 +251,7 @@ describe('Auto Mode — ordered projects, pivot-on-block, shadow-gated (E3)', ()
   it('Desktop auto-reads its inbox at launch', async () => {
     const root = freshRoot()
     const desktop = new DesktopAdapter({ mailRoot: root })
-    await desktop.dispatch({ sender: 'bion', recipient: 'desktop', body: `launch ${randomUUID()}`, origin: 'bion' })
+    await desktop.dispatch({ sender: 'bion', recipient: 'desktop', body: `@intent status\n@field launch=${randomUUID()}`, origin: 'bion' })
     const read = await desktopLaunchRead({ mailRoot: root })
     expect(read.consumed).toHaveLength(1)
   })

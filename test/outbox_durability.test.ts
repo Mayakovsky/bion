@@ -4,7 +4,7 @@ import { rmSync, mkdirSync, renameSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, basename } from 'node:path'
 import { repairPublishes } from '../src/db/outbox.js'
-import { mailboxRoot } from '../src/mailbox/mailbox.js'
+import { mailboxRoot, writePacket } from '../src/mailbox/mailbox.js'
 import { repoPath } from '../src/paths.js'
 import {
   routePacket,
@@ -15,7 +15,6 @@ import {
   DesktopAdapter,
   createTask,
   getTask,
-  writePacket,
   listBox,
   query,
   type NotifyInput,
@@ -27,7 +26,7 @@ const freshRoot = () => join(tmpdir(), `bion-mail-${randomUUID()}`)
 describe('transactional outbox durability (rename-window)', () => {
   it('seam 1 — crash after row-commit / before publish: reconciler publishes exactly once', async () => {
     const root = freshRoot()
-    const body = `d1-seam1 ${randomUUID()}`
+    const body = `@intent status\n@field n=d1-seam1 ${randomUUID()}`
 
     // routePacket commits the row + publish-intent, then we STOP before draining (crash).
     const routed = await routePacket({ sender: 'desktop', recipient: 'kov', body, origin: 'desktop', mailRoot: root })
@@ -91,7 +90,7 @@ describe('transactional outbox durability (rename-window)', () => {
 
   it('rename-window — a committed row whose file vanished is re-published from the persisted payload', async () => {
     const root = freshRoot()
-    const body = `d1-repair ${randomUUID()}`
+    const body = `@intent status\n@field n=d1-repair ${randomUUID()}`
     const routed = await routePacket({ sender: 'desktop', recipient: 'kov', body, origin: 'desktop', mailRoot: root })
     await drainOutbox()
     expect(listBox('kov', 'unread', root)).toHaveLength(1)
@@ -125,7 +124,7 @@ describe('transactional outbox durability (rename-window)', () => {
 describe('repair never resurrects a filed packet; tests never touch the live mail root (R2 D.2)', () => {
   it('a packet moved to flagged/ or read/ without a DB consumption is not re-created in unread/', async () => {
     const root = freshRoot()
-    const routed = await routePacket({ sender: 'kov', recipient: 'desktop', body: `filed ${randomUUID()}`, origin: 'kov', mailRoot: root })
+    const routed = await routePacket({ sender: 'kov', recipient: 'desktop', body: `@intent status\n@field filed=${randomUUID()}`, origin: 'kov', mailRoot: root })
     await drainOutbox()
     const unread = routed.finalPath
     const name = basename(unread)

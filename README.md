@@ -127,6 +127,10 @@ An intent that is not in the table is refused with an error. The daemon's mail f
 Under all of it lies the stall net (`src/notify/stall.ts`), run by the heartbeat checker every minute without daemon or database: mail that waits on a Desk, or an agent whose last word was
 to its Desk, and no mail or poll from that Desk for 10 minutes, rings the phone with who waits on whom, once for each mail. Files it cannot read ring too. Its memory: `.bion/state/stall.json`.
 The checker also owes the chat a line for every unread packet of that kind that no sender announced within 10 minutes.
+Every packet goes through one door, `enqueuePacket` in `src/core/routing.ts`, which asks the table; `test/policy.test.ts` fails when another module writes mail.
+Lines are typed into one conversation only, the one whose title is in `.bion/state/chat-title.txt` (`scripts/chat-pin.ps1`). With another chat open the line is held, and after 10 minutes the phone names the title it expects: after renaming the chat, put the new title in that file.
+The daemon watches the checker as the checker watches the daemon: no finished run for 5 minutes rings once (`src/notify/machine.ts`, stamp `.bion/state/checker-ran.txt`). Under 500 MB free on the state disk the checker rings once.
+Comms is a closed project (Desk directive R25): new machinery needs a design round, and a change of any agent's role needs a one-page check of the policy table and the standing rules. Bug fixes are maintenance.
 The daemon also keeps a copy of what the phone sees (`src/notify/mirror.ts`): `.bion/ntfy/<label>/<YYYY-MM-DD>.jsonl`, one message a line, days in UTC.
 The folder has the topic's label, never its name. Another topic is one line in `.env.local` (`BION_NTFY_TOPIC_<NAME>=https://<server>/<topic>`),
 picked up within a minute. No live stream for 10 minutes with the network up: the checker pushes COMMS FAULT. To rebuild from the logs: `tsx src/daemon/ntfyMirror.ts --history <day>`.

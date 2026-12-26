@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
-import { send, recordEvent, query } from '../src/index.js'
+import { send } from '../src/core/send.js'
+import { recordEvent, query } from '../src/index.js'
 
 // Gate A: UPDATE/DELETE on messages/events are rejected for the runtime role (inv 5).
 // The runtime pool connects as bion_rw, which lacks UPDATE/DELETE on these tables.

@@ -5,6 +5,7 @@
 # screensaver with sign-in runs: Windows then refuses simulated keys ("Access is denied"), and the daemon types the line after the unlock
 # (src/notify/delivery.ts). A plain screensaver is only burn protection: it is ended with a mouse movement and the line typed at once (Forces, 25 Dec 2026). -InputDesktop is for the test: the name to believe instead of asking Windows.
 # usage: powershell -NoProfile -ExecutionPolicy Bypass -STA -File live-notify.ps1 (-Text "<line>" | -TextFile <path>) [-Attempts 12] [-DelayMs 5000] [-Log <path>] [-DraftState <path>]
+# -ChatFile: a file with the title of the one conversation to type into (chat-pin.ps1). Any other conversation open: exit 5, nothing typed.
 # -DraftState: where the abandoned-draft rule (draft-rule.ps1) keeps its clock. Without it, text in the box always holds the line.
 param(
   [string]$Text = '',
@@ -13,10 +14,13 @@ param(
   [int]$DelayMs = 5000,
   [string]$Log = '',
   [string]$DraftState = '',
+  [string]$ChatFile = '',
   [string]$InputDesktop = ''
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'draft-rule.ps1')
+. (Join-Path $PSScriptRoot 'chat-pin.ps1')
+if (-not $ChatFile) { $ChatFile = Join-Path (Split-Path -Parent $PSScriptRoot) '.bion\state\chat-title.txt' } # a daemon started before the pin existed does not pass it
 function Say([string]$m) {
   Write-Output $m
   if ($Log) { try { Add-Content -Path $Log -Value ("{0} {1}" -f (Get-Date -Format o), $m) -Encoding utf8 } catch {} }
@@ -119,6 +123,9 @@ for ($i = 1; $i -le $Attempts; $i++) {
   try {
     $win = Find-ClaudeWindow
     if (-not $win) { throw 'Claude window not found' }
+    # the pinned conversation, or none at all: a line in another chat is a line nobody at the Desk reads
+    $wrong = Test-ChatPin $ChatFile $win.Current.Name
+    if ($wrong) { Say "LIVE-NOTIFY WRONG CHAT: $wrong, Desktop was NOT told: $Text"; exit 5 }
     $box = Find-ByName $win 'Write your prompt to Claude' ([System.Windows.Automation.ControlType]::Edit)
     if (-not $box) { throw 'prompt box not found' }
     # never overwrite a draft Forces is typing: wait until the box is empty, or its text is abandoned (draft-rule.ps1)
@@ -147,6 +154,7 @@ for ($i = 1; $i -le $Attempts; $i++) {
       }
       $carried = ", with a draft of $($draft.Trim().Length) characters left since $($since.ToLocalTime().ToString('HH:mm'))"
     }
+    if (Test-ChatPin $ChatFile $win.Current.Name) { throw 'the conversation was changed while the line was typed; nothing sent' }
     $send = Find-ByName $win 'Send message' ([System.Windows.Automation.ControlType]::Button)
     if (-not $send) { throw 'Send button not found (text not pasted?)' }
     $send.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()

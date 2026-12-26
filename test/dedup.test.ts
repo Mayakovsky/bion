@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { randomUUID } from 'node:crypto'
-import { send, recordEvent, query } from '../src/index.js'
+import { send } from '../src/core/send.js'
+import { recordEvent, query } from '../src/index.js'
 
 // Gate A: a dedup_key replay is a no-op (inv 11).
 describe('idempotency / dedup_key replay is a no-op', () => {

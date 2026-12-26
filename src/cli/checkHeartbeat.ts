@@ -11,6 +11,7 @@ import { stateDir } from '../core/agentState.js'
 import { adoptUnnoticed, faultBlocked, faultUndelivered } from '../notify/delivery.js'
 import { faultUnanswerable } from '../notify/askFault.js'
 import { faultStalled } from '../notify/stall.js'
+import { guardDisk, stampChecker } from '../notify/machine.js'
 import { checkMirror } from '../notify/mirror.js'
 import { liveWakeRun, pidAlive } from '../core/wakeRecord.js'
 
@@ -404,6 +405,8 @@ if (isMain) {
             : ` boot=${new Date(r.session.bootMs).toISOString()} logon=${r.session.logonMs === null ? 'none' : new Date(r.session.logonMs).toISOString()}`
       console.log(`[check-heartbeat] ${r.outcome} (age=${r.ageMs === null ? 'n/a' : `${Math.round(r.ageMs / 1000)}s`})${r.restart ? ` restart=${r.restart.outcome} (${r.restart.why})` : ''}${sess}`)
     })
+    // first: with a full disk the rest cannot keep its memory
+    .finally(() => guardDisk(notifyForces).then((rang) => { if (rang) console.log('[check-heartbeat] disk almost full: the phone was told') }, (err) => { console.error('disk check failed:', (err as Error).name) }))
     // a mail nobody was told about pages from here too: this check needs neither the daemon nor the database
     .finally(async () => { try { adoptUnnoticed(['desktop', 'desktop2', 'desktop3', 'desktop4']) } catch (err) { console.error('backstop scan failed:', (err as Error).message) } })
     // the net under all the others, before them: what it rings for, they need not ring for again
@@ -412,6 +415,8 @@ if (isMain) {
     .finally(() => faultBlocked(notifyForces).then((held) => { if (held.length) console.log(`[check-heartbeat] comms fault: ${held.length} line(s) cannot be typed`) }, (err) => { console.error('blocked line push failed:', (err as Error).name) }))
     .finally(() => checkMirror({ send: notifyForces, daemonAlive: isDaemonAlive(heartbeatPath(), STALE_MAX_AGE_MS) }).then((dead) => { if (dead.length) console.log(`[check-heartbeat] comms fault: no live ntfy stream for ${dead.join(', ')}`) }, (err) => { console.error('ntfy mirror check failed:', (err as Error).name) }))
     .finally(() => faultUnanswerable(notifyForces, { startedAt: readHeartbeat()?.startedAt }).then((lost) => { if (lost.length) console.log(`[check-heartbeat] approval fault: nobody can answer ${lost.join(', ')}`) }, (err) => { console.error('approval fault push failed:', (err as Error).name) }))
+    // last: the daemon rings when this stamp grows old (notify/machine.ts)
+    .finally(() => { try { stampChecker() } catch (err) { console.error('checker stamp failed:', (err as Error).name) } })
     .then(() => process.exit(0))
     .catch((err) => {
       console.error('bion check-heartbeat failed:', err.message)

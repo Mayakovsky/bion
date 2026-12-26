@@ -12,7 +12,7 @@ describe('Desktop → Kov handoff through Bion', () => {
 
     // Desktop produces a handoff summary from live Bion state; make it unique per run.
     const hp = await handoff('kov')
-    const body = `${hp.markdown}\n<!-- run ${randomUUID()} -->\n`
+    const body = `@intent directive\n@field handoff=1\n\n${hp.markdown}\n<!-- run ${randomUUID()} -->\n`
 
     // Bion routes Desktop's packet to Kov's mailbox + registers it (routing authority).
     const disp = await kov.dispatch({

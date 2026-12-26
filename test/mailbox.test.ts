@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { writePacket, listBox, movePacket, mailboxRoot, repoPath } from '../src/index.js'
+import { writePacket } from '../src/mailbox/mailbox.js'
+import { listBox, movePacket, mailboxRoot, repoPath } from '../src/index.js'
 import { sha256 } from '../src/index.js'
 
 function freshRoot(): string {

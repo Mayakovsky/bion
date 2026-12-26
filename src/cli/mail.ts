@@ -185,7 +185,7 @@ export async function sendMail(args: SendArgs, opts: SendOptions = {}): Promise<
   if (DIRECTIVE_INTENTS.has(args.intent)) {
     result.task = await createDirectiveTask(result.message, args.intent, args.note)
   }
-  if (CLOSING_INTENTS[args.intent]) {
+  if (CLOSING_INTENTS[args.intent] && (args.fields.task || !args.fields['sent-by']?.endsWith('/daemon'))) { // the daemon's "blocked" is about a restart or an ask, not about the task at hand
     const r = await closeTasksForReport(args.from, args.intent, { task: args.fields.task, refs: args.refs })
     result.closed = r.closed
     result.warning = r.warning
@@ -258,9 +258,12 @@ export function formatPollResult(result: PollResult): string {
 
 const REPO_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
+/** The title of the one conversation lines are typed into (scripts/chat-pin.ps1). */
+const chatFile = (): string => resolve(stateDir(), 'chat-title.txt')
+
 /** The command line that types `text`. It logs every attempt to .bion/state/live-notify.log unless `log` is false. */
 function notifyArgs(text: string, attempts: number, log = true): string[] {
-  return ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', resolve(REPO_DIR, 'scripts', 'live-notify.ps1'), '-Text', text, '-Attempts', String(attempts), '-DraftState', resolve(stateDir(), 'chat-draft.json'), ...(log ? ['-Log', resolve(stateDir(), 'live-notify.log')] : [])]
+  return ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', resolve(REPO_DIR, 'scripts', 'live-notify.ps1'), '-Text', text, '-Attempts', String(attempts), '-DraftState', resolve(stateDir(), 'chat-draft.json'), '-ChatFile', chatFile(), ...(log ? ['-Log', resolve(stateDir(), 'live-notify.log')] : [])]
 }
 
 /** One try without blocking the caller's event loop: the daemon's retry of held notices, which logs for itself. */
@@ -296,7 +299,7 @@ export function liveNotifyTextDetached(line: string): void {
     const textFile = resolve(dir, `live-notify-${process.pid}-${Date.now()}.txt`)
     writeFileSync(textFile, line, 'utf8')
     const child = spawn('cmd.exe', ['/d', '/c', 'start', '""', '/min', 'powershell', '-NoProfile', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-STA',
-      '-File', resolve(REPO_DIR, 'scripts', 'live-notify.ps1'), '-TextFile', textFile, '-Log', resolve(dir, 'live-notify.log'), '-DraftState', resolve(dir, 'chat-draft.json')], {
+      '-File', resolve(REPO_DIR, 'scripts', 'live-notify.ps1'), '-TextFile', textFile, '-Log', resolve(dir, 'live-notify.log'), '-DraftState', resolve(dir, 'chat-draft.json'), '-ChatFile', chatFile()], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,

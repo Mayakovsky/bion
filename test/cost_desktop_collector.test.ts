@@ -72,7 +72,7 @@ describe('desktop cost collector — char-size estimate, always approximate, nev
 
   it('routePacket wires the collector: a dispatch TO desktop records tokens_in sized off the full body', async () => {
     const root = freshRoot()
-    const body = 'z'.repeat(123)
+    const body = '@intent status\n@field z='.padEnd(123, 'z')
     const routed = await routePacket({ sender: 'bion', recipient: 'desktop', body, origin: 'bion', type: 'status', mailRoot: root })
 
     const rows = await query<{ tokens_in: number; target_seat: string; trigger_class: string; is_approximate: boolean }>(
@@ -88,7 +88,7 @@ describe('desktop cost collector — char-size estimate, always approximate, nev
 
   it('routePacket records nothing when neither party is desktop', async () => {
     const root = freshRoot()
-    const routed = await routePacket({ sender: 'bion', recipient: 'kov', body: 'hello', origin: 'bion', mailRoot: root })
+    const routed = await routePacket({ sender: 'bion', recipient: 'kov', body: '@intent status\n@field a=hello', origin: 'bion', mailRoot: root })
     const rows = await query<{ n: string }>(`SELECT count(*)::text AS n FROM events WHERE dedup_key = $1`, [
       `cost.desktop:${routed.message.id}`,
     ])
