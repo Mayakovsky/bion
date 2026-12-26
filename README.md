@@ -124,6 +124,11 @@ The checker also looks at the Desk boxes themselves: a content packet unread for
 The daemon also keeps a copy of what the phone sees (`src/notify/mirror.ts`): `.bion/ntfy/<label>/<YYYY-MM-DD>.jsonl`, one message a line, days in UTC.
 The folder has the topic's label, never its name. Another topic is one line in `.env.local` (`BION_NTFY_TOPIC_<NAME>=https://<server>/<topic>`),
 picked up within a minute. No live stream for 10 minutes with the network up: the checker pushes COMMS FAULT. To rebuild from the logs: `tsx src/daemon/ntfyMirror.ts --history <day>`.
+A push a round asks for (`bion lane ask`) also goes to Forces's phone with a YES and a NO button (`src/daemon/approvals.ts`). A tap sends a
+one-time token to the approvals topic; the daemon checks it and runs exactly the push it showed. Tokens last 4 hours. A used, old or
+unknown one does nothing and rings the phone. Log: `.bion/state/approvals.log`. Again after it expired: `bion lane phone <agent> <ask id>`;
+a test that fires nothing: `bion lane ask <agent> --action approval-drill --why "<text>"`.
+It cannot tell the phone from another program that knows the token, and every program on this Windows account can read the phone topic.
 
 Day-to-day CLIs (`tsx src/cli/*.ts`, wired as `pnpm` scripts): `status`, `task`, `mail`, `state`,
 `gate`, `cost`, `auto-report`, `check-heartbeat`. `scripts/install-bion-cli.sh` puts a `bion`

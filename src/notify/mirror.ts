@@ -52,7 +52,7 @@ export function mirrorTopics(vars: Record<string, string | undefined>): { topics
   return { topics, bad }
 }
 
-interface NtfyMessage { id: string; time: number; event: string; title?: string; message?: string; priority?: number; tags?: string[]; attachment?: { name?: string } }
+export interface NtfyMessage { id: string; time: number; event: string; title?: string; message?: string; priority?: number; tags?: string[]; attachment?: { name?: string } }
 
 const dayFile = (dir: string, label: string, time: string): string => join(dir, label, `${time.slice(0, 10)}.jsonl`)
 
@@ -64,8 +64,18 @@ export function readEntries(dir: string, label: string): Entry[] {
   }))
 }
 
+/** Where a followed topic's messages go: the mirror's folder, or the approvals (daemon/approvals.ts). */
+export interface Sink {
+  /** Takes a message; false for one it had already. */
+  add(m: NtfyMessage, source: 'live' | 'backfill'): boolean
+  /** Where to resume (ntfy's `since`). */
+  since(): string
+  /** The same for the first look after a start. */
+  first(): string
+}
+
 /** One topic's folder. Every message is written once, whichever way it came. */
-export class TopicStore {
+export class TopicStore implements Sink {
   private readonly ids = new Set<string>()
   /** Unix time of the newest message ntfy gave us. */
   private newest = 0
@@ -75,6 +85,8 @@ export class TopicStore {
   private seen(id: string, time: number): void { this.ids.add(id); this.newest = Math.max(this.newest, time) }
   /** Where to resume; a minute of overlap costs nothing. */
   since(): string { return this.newest ? String(Math.floor(this.newest) - 60) : 'all' }
+  /** At a start: all the server holds. */
+  first(): string { return 'all' }
   /** The topic's name never lands in the tree, also when a message quotes it. */
   private hide(s: string): string {
     const name = this.topic.url.split('/').at(-1)!
@@ -151,7 +163,7 @@ async function read(t: Topic, query: string, o: { fetchImpl: Fetch; idleMs: numb
   } finally { clearTimeout(timer) }
 }
 
-export const poll = async (t: Topic, store: TopicStore, signal: AbortSignal, fetchImpl: Fetch = fetch, since = store.since()): Promise<number> => {
+export const poll = async (t: Topic, store: Sink, signal: AbortSignal, fetchImpl: Fetch = fetch, since = store.since()): Promise<number> => {
   let n = 0
   await read(t, `poll=1&since=${since}`, { fetchImpl, idleMs: 30_000, signal, line: (m) => { if (store.add(m, 'backfill')) n++ } })
   return n
@@ -164,8 +176,8 @@ const pause = (ms: number, signal: AbortSignal): Promise<void> => new Promise((d
   signal.addEventListener('abort', end)
 })
 
-async function follow(t: Topic, o: { dir: string; signal: AbortSignal; fetchImpl: Fetch; times: FollowTimes; status: (p: Partial<TopicStatus>) => void }): Promise<void> {
-  const store = new TopicStore(o.dir, t), { fetchImpl, signal, times } = o
+export async function follow(t: Topic, store: Sink, o: { signal: AbortSignal; fetchImpl: Fetch; times: FollowTimes; status: (p: Partial<TopicStatus>) => void }): Promise<void> {
+  const { fetchImpl, signal, times } = o
   const now = (): string => new Date().toISOString()
   let first = true, wait = times.firstPauseMs, said = ''
   const failed = (what: string, err: unknown): void => {
@@ -177,7 +189,7 @@ async function follow(t: Topic, o: { dir: string; signal: AbortSignal; fetchImpl
   }
   while (!signal.aborted) {
     try {
-      const n = await poll(t, store, signal, fetchImpl, first ? 'all' : undefined) // at a start take all the server holds
+      const n = await poll(t, store, signal, fetchImpl, first ? store.first() : undefined)
       first = false
       o.status({ pollAt: now(), ...(n ? { messageAt: now() } : {}) })
     } catch (err) { failed('poll', err) }
@@ -220,7 +232,7 @@ export async function runMirror(o: MirrorOptions): Promise<void> {
         running.set(t.label, { topic: t, stop })
         status.topics[t.label] = old[t.label] ?? { added: new Date().toISOString() } // a restart must not make a long-dead stream look new
         console.log(`[mirror] following ${t.label}`)
-        void follow(t, { dir, fetchImpl, times, signal: AbortSignal.any([o.signal, stop.signal]), status: (p) => { if (!stop.signal.aborted) { Object.assign(status.topics[t.label]!, p); save() } } })
+        void follow(t, new TopicStore(dir, t), { fetchImpl, times, signal: AbortSignal.any([o.signal, stop.signal]), status: (p) => { if (!stop.signal.aborted) { Object.assign(status.topics[t.label]!, p); save() } } })
           .catch((err) => { console.error(`[mirror] ${t.label} stopped (${reason(err)}), starting it again`); if (running.get(t.label)?.stop === stop) running.delete(t.label) })
       }
       save()
