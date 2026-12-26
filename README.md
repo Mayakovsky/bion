@@ -122,6 +122,7 @@ A content mail to a Desk is owed a typed line until it is typed (`src/notify/del
 screensaver is ended and the line typed at once; behind a real lock, a sign-in screen or in sleep nothing can be typed, so the daemon tries again every tick. Neither leg through after 10 minutes: the heartbeat checker pushes COMMS FAULT.
 A line that was pushed but cannot be typed for 10 minutes with the screen open (unsent text in the chat box is never overwritten) rings the phone once too.
 Text that has not changed for 30 minutes while lines wait is an abandoned draft: it is sent at the head of the message, marked `your unsent draft:`, and the lines follow (`scripts/draft-rule.ps1`).
+The daemon's own packets (wakes, restarts, expired asks) are silent. Forces's answer on the phone is not one of them: its mail is owed a typed line like any report, and the next tick types it.
 The checker also looks at the Desk boxes themselves: a content packet unread for 10 minutes that no sender announced is held and faulted the same way, whatever the cause.
 The daemon also keeps a copy of what the phone sees (`src/notify/mirror.ts`): `.bion/ntfy/<label>/<YYYY-MM-DD>.jsonl`, one message a line, days in UTC.
 The folder has the topic's label, never its name. Another topic is one line in `.env.local` (`BION_NTFY_TOPIC_<NAME>=https://<server>/<topic>`),
