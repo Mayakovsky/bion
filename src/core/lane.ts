@@ -41,6 +41,9 @@ export interface Ask {
   at: string
   status: 'open' | 'done' | 'refused'
   result?: string
+  /** Approval by a tap on Forces's phone (daemon/approvals.ts). wanted: the daemon is to send it; offered: it is on the phone;
+   *  expired or spent: over, and only `bion lane phone` sends it again. Nothing here approves anything: what counts is in the daemon's memory. */
+  phone?: 'wanted' | 'offered' | 'expired' | 'spent'
 }
 
 /** A holder no hook has touched for this long is a session that died, or was interrupted, without a word. */
@@ -189,8 +192,13 @@ export function adoptWorkingWindow(agent: string, root?: string, now = Date.now(
 
 /** scripts/restart-daemon.ps1; with -RotateLogins it also makes new database passwords while the daemon is down. */
 export const RESTART_DAEMON = 'restart-daemon'
+/** Does nothing: an ask to test the way to the phone and back with. */
+export const APPROVAL_DRILL = 'approval-drill'
+/** What a tap on the phone can fire. `gh` and restarts stay with the window. */
+export const phoneable = (action: string): boolean => action === APPROVAL_DRILL || /^git push /.test(action)
 /** Why `action` may not be asked for, or null. One plain command: a push that adds commits, `gh`, or the daemon restart. */
 export function badAction(action: string): string | null {
+  if (action === APPROVAL_DRILL) return null
   if (action === RESTART_DAEMON || action === `${RESTART_DAEMON} -RotateLogins`) return null
   if (!/^[\w ./:@=,#-]+$/.test(action)) return 'one plain command only: no quotes, pipes, redirects or chaining'
   if (/^gh \S/.test(action)) return null
@@ -209,7 +217,7 @@ export function addAsk(agent: string, ask: Pick<Ask, 'action' | 'cwd' | 'why' | 
     const all = readAsks(agent, root)
     const same = all.find((a) => a.status === 'open' && a.action === ask.action && a.cwd === ask.cwd)
     if (same) return same
-    const made: Ask = { id: `ask-${randomUUID().slice(0, 6)}`, ...ask, at: new Date().toISOString(), status: 'open' }
+    const made: Ask = { id: `ask-${randomUUID().slice(0, 6)}`, ...ask, at: new Date().toISOString(), status: 'open', ...(phoneable(ask.action) ? { phone: 'wanted' as const } : {}) }
     writeJson(file(agent, 'asks.json', root), [...all.filter((a) => a.status === 'open'), ...all.filter((a) => a.status !== 'open').slice(-20), made])
     return made
   })
@@ -219,6 +227,10 @@ export function openAsk(agent: string, id: string, root?: string): Ask {
   if (!a) throw new Error(`${agent} has no request ${id}`)
   if (a.status !== 'open') throw new Error(`${id} is already ${a.status}`)
   return a
+}
+/** Where the phone side of an open ask stands. */
+export function setPhone(agent: string, id: string, phone: Ask['phone'], root?: string): void {
+  locked(agent, root, () => writeJson(file(agent, 'asks.json', root), readAsks(agent, root).map((x) => (x.id === id && x.status === 'open' ? { ...x, phone } : x))))
 }
 export function closeAsk(agent: string, id: string, status: 'done' | 'refused', result: string, root?: string): Ask {
   return locked(agent, root, () => {

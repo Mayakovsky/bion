@@ -4,7 +4,7 @@ import { resolve } from 'node:path'
 import { setState } from '../core/agentState.js'
 import { recordEvent } from '../core/events.js'
 import { deskFor } from '../core/hookPackets.js'
-import { addAsk, callerFromEnv, claimLane, closeAsk, laneHolder, latestStep, openAsk, openAsks, readAsks, releaseLane, tag, type Caller } from '../core/lane.js'
+import { addAsk, phoneable, setPhone, callerFromEnv, claimLane, closeAsk, laneHolder, latestStep, openAsk, openAsks, readAsks, releaseLane, tag, type Caller } from '../core/lane.js'
 import { liveWakeRun, patchWakeRecord, pidAlive } from '../core/wakeRecord.js'
 import { closePool, pool, type Executor } from '../db/pool.js'
 import { requestRestart } from '../daemon/restart.js'
@@ -15,10 +15,11 @@ import { IMPLEMENTER_IDS, requireLane, parseMailArgv, sendAndNotify, type SendAr
 //   take <agent>                                     stop the daemon's round and give the lane to this window (Forces's word)
 //   release <agent>                                  end a takeover
 //   ask <agent> --action "<command>" --why "<text>" [--in <folder>]   a round asks the window for one push, gh command or restart-daemon
+//   phone <agent> <ask id>                           send an open push request to Forces's phone (again); a new one goes by itself
 //   restart <agent> --grant <mail id>                a daemon restart the desk granted (field restart-grant=yes): the daemon does it when no round runs
 //   done|refuse <agent> <ask id> --result "<text>"   the window answers; the desk is mailed
 
-const USAGE = `usage: bion lane status [agent] | take <agent> | release <agent> | ask <agent> --action "<git push ...|gh ...|restart-daemon [-RotateLogins]>" --why "<text>" [--in <folder>] | restart <agent> --grant <mail id> | done <agent> <ask id> --result "<text>" | refuse <agent> <ask id> --result "<text>"`
+const USAGE = `usage: bion lane status [agent] | take <agent> | release <agent> | ask <agent> --action "<git push ...|gh ...|restart-daemon [-RotateLogins]>" --why "<text>" [--in <folder>] | phone <agent> <ask id> | restart <agent> --grant <mail id> | done <agent> <ask id> --result "<text>" | refuse <agent> <ask id> --result "<text>"`
 
 export interface LaneDeps {
   root?: string
@@ -113,7 +114,13 @@ async function main(): Promise<void> {
   } else if (cmd === 'ask') {
     if (!flags.action || !flags.why) throw new Error(USAGE)
     const a = addAsk(known(agent), { action: flags.action, cwd: flags.in ?? null, why: flags.why, from: me ? tag(agent!, me) : `${agent}/shell` })
-    console.log(`${a.id}: asked. ${agent}'s window shows it at its next prompt, for the user to say yes or no; the answer goes to ${deskFor(agent!)} by mail.`)
+    console.log(`${a.id}: asked. ${agent}'s window shows it at its next prompt, for the user to say yes or no${a.phone ? ", and the daemon sends it to Forces's phone" : ''}; the answer goes to ${deskFor(agent!)} by mail.`)
+  } else if (cmd === 'phone' && id) {
+    const a = openAsk(known(agent), id)
+    if (!phoneable(a.action)) throw new Error(`only a git push can be approved on the phone; ${id} is for the window`)
+    if (a.phone === 'offered') throw new Error(`${id} is on the phone already`)
+    setPhone(agent!, id, 'wanted')
+    console.log(`${id}: the daemon sends it to Forces's phone within seconds. A tap there answers it; the outcome goes to ${deskFor(agent!)} by mail.`)
   } else if (cmd === 'restart') {
     if (!flags.grant) throw new Error(USAGE)
     requireLane(known(agent), 'restart the daemon', undefined, me)

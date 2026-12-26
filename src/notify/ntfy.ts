@@ -27,7 +27,12 @@ export interface NotifyOptions {
   url?: string
   token?: string
   fetchImpl?: FetchLike
+  /** Buttons. Here and not in NotifyInput, because that is stored in the database and an approval's button holds a one-time token. */
+  actions?: NtfyAction[]
 }
+
+/** A button on the phone that makes the phone itself send one HTTP request. `clear`: the notification goes once that worked. */
+export interface NtfyAction { action: 'http'; label: string; url: string; method: 'POST'; body: string; clear: boolean }
 
 /** A log-safe one-line description of a notification. Deliberately omits URL + token (inv 9). */
 export function describeNotify(input: NotifyInput): string {
@@ -45,6 +50,7 @@ export async function notifyForces(input: NotifyInput, opts: NotifyOptions = {})
     Priority: String(input.priority ?? 3),
     Tags: (input.tags ?? []).join(','),
   }
+  if (opts.actions?.length) headers.Actions = JSON.stringify(opts.actions)
   if (token) headers.Authorization = `Bearer ${token}` // auth header only; never logged
 
   const res = await doFetch(url, { method: 'POST', headers, body: input.message, signal: AbortSignal.timeout(10_000) }) // a hung push must not hang the daemon tick
