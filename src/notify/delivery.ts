@@ -212,12 +212,12 @@ export async function faultUndelivered(send: NotifyFn, root?: string, now = Date
 
 /** Lines that were pushed but cannot be typed although the screen is open: on 26 Dec 2026 two forgotten characters in the chat box kept every
  *  line out for an hour, and only the log knew. The box may hold a draft of Forces's, so it is never cleared; the phone says it, once
- *  until everything held is typed. */
+ *  until everything held is typed. After 30 minutes unchanged the draft goes out with the lines (scripts/draft-rule.ps1). */
 export async function faultBlocked(send: NotifyFn, root?: string, now = Date.now()): Promise<Held[]> {
   const held = heldNotices(root).filter((h) => h.blocked)
   const late = held.filter((h) => now - Date.parse(h.blocked!.since) > FAULT_AFTER_MS)
   if (!late.length || held.some((h) => h.blocked!.said)) return []
-  const why = late.some((h) => h.blocked!.draft) ? 'The chat box in the Claude app holds unsent text. Send it or clear it, and they are typed within a minute.' : 'The Claude app cannot be typed into: is it open, on a conversation?'
+  const why = late.some((h) => h.blocked!.draft) ? 'The chat box in the Claude app holds unsent text. Send it or clear it, and they are typed within a minute. Left unchanged for 30 minutes, it is sent along with them, marked as your unsent draft.' : 'The Claude app cannot be typed into: is it open, on a conversation?'
   const r = await send({ title: 'Bion COMMS FAULT', message: `${held.length} chat line(s) to the Desk cannot be typed. ${why} The mail itself is in the box.`, priority: 4, tags: ['bion', 'warning'] })
   if (!r.sent) {
     if (r.dryRun) return []
