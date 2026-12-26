@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { repoPath } from '../src/paths.js'
-import { DROP_AFTER_MS, FAULT_AFTER_MS, adoptUnnoticed, delivered, faultUndelivered, heldNotices, hold, redeliver, type Held } from '../src/notify/delivery.js'
+import { DROP_AFTER_MS, FAULT_AFTER_MS, adoptUnnoticed, delivered, faultBlocked, faultUndelivered, heldNotices, hold, redeliver, type Held } from '../src/notify/delivery.js'
 import { PushRefused } from '../src/notify/push.js'
 import { tick } from '../src/daemon/daemon.js'
 import { drainOutbox, enqueueOutbox, query, withTransaction, type NotifyInput } from '../src/index.js'
@@ -38,6 +38,31 @@ describe('held notices', () => {
     expect(heldNotices()).toEqual([])
     expect(await redeliver(open, undefined, now + 700_000)).toBe(0)
     expect(typed).toHaveLength(1)
+  })
+
+  it('pushed, but the chat box holds a draft: after 10 minutes the phone is told once, until all is typed; a lock never rings', async () => {
+    const t0 = Date.now(), min = 60_000, sent: NotifyInput[] = []
+    const send = async (i: NotifyInput) => { sent.push(i); return { sent: true, dryRun: false, status: 200 } }
+    const draft = async () => ({ ok: false, output: 'live-notify attempt 1/1 failed: prompt box has text in it (Forces typing?)\nLIVE-NOTIFY FAILED after 1 attempts' })
+    const pushed = { at: new Date(t0).toISOString(), status: 200, by: 'outbox' as const }
+    hold(notice({ pushed }))
+    await redeliver(locked, undefined, t0)
+    expect(await faultBlocked(send, undefined, t0 + 60 * min)).toEqual([])
+    await redeliver(draft, undefined, t0 + 60 * min)
+    expect(await faultBlocked(send, undefined, t0 + 69 * min)).toEqual([])
+    await redeliver(draft, undefined, t0 + 70 * min) // the clock runs from the first failure
+    await expect(faultBlocked(async () => ({ sent: false, dryRun: false, status: 429 }), undefined, t0 + 71 * min)).rejects.toThrow(/429/)
+    expect(await faultBlocked(send, undefined, t0 + 71 * min)).toHaveLength(1)
+    hold(notice({ pushed })) // one more joins: same blockage, no second ring
+    await redeliver(draft, undefined, t0 + 72 * min)
+    expect(await faultBlocked(send, undefined, t0 + 90 * min)).toEqual([])
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.message).toMatch(/unsent text/)
+    expect(JSON.stringify(sent)).not.toContain('private')
+    expect(await redeliver(async () => ({ ok: true, output: 'sent' }), undefined, t0 + 91 * min)).toBe(2)
+    hold(notice({ pushed }))
+    await redeliver(draft, undefined, t0 + 92 * min)
+    expect(await faultBlocked(send, undefined, t0 + 103 * min)).toHaveLength(1)
   })
 
   it('a notice its sender is still typing is left alone; a sender that died leaves it to the daemon; a crash of the typist loses nothing', async () => {

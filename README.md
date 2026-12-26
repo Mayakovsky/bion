@@ -120,6 +120,7 @@ checker (3 tries an hour). To keep it down on purpose: `Disable-ScheduledTask Bi
 A phone push from a session is queued and the daemon sends it on its next tick; `.bion/state/live-notify.log` shows ntfy's answer.
 A content mail to a Desk is owed a typed line until it is typed (`src/notify/delivery.ts`, `.bion/state/held-notices/`): a plain
 screensaver is ended and the line typed at once; behind a real lock, a sign-in screen or in sleep nothing can be typed, so the daemon tries again every tick. Neither leg through after 10 minutes: the heartbeat checker pushes COMMS FAULT.
+A line that was pushed but cannot be typed for 10 minutes with the screen open (unsent text in the chat box is never overwritten) rings the phone once too.
 The checker also looks at the Desk boxes themselves: a content packet unread for 10 minutes that no sender announced is held and faulted the same way, whatever the cause.
 The daemon also keeps a copy of what the phone sees (`src/notify/mirror.ts`): `.bion/ntfy/<label>/<YYYY-MM-DD>.jsonl`, one message a line, days in UTC.
 The folder has the topic's label, never its name. Another topic is one line in `.env.local` (`BION_NTFY_TOPIC_<NAME>=https://<server>/<topic>`),
@@ -129,7 +130,7 @@ What a round needs a person for (`bion lane ask`: a push, a gh command, a daemon
 checks it and runs exactly what it showed. While a drill is open, the agent's other asks wait for it. An ask that nobody can answer rings the
 phone as a FAULT, from the heartbeat checker (`src/notify/askFault.ts`). Forces can still answer in a session he opened himself. Tokens last 4 hours. A used, old or
 unknown one does nothing and rings the phone. Log: `.bion/state/approvals.log`. Again after it expired: `bion lane phone <agent> <ask id>`;
-a test that fires nothing: `bion lane ask <agent> --action approval-drill --why "<text>"`.
+a test that fires nothing: `bion lane ask <agent> --action approval-drill --why "<text>"`. A round takes back its own agent's request with `bion lane withdraw`; it can never approve one.
 It cannot tell the phone from another program that knows the token, and every program on this Windows account can read the phone topic.
 
 Day-to-day CLIs (`tsx src/cli/*.ts`, wired as `pnpm` scripts): `status`, `task`, `mail`, `state`,
