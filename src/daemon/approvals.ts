@@ -12,7 +12,7 @@ import { notifyForces, type NotifyInput, type NotifyOptions, type NotifyResult }
 import { logPush, pushForces } from '../notify/push.js'
 import { repoPath } from '../paths.js'
 import { restartOnTap } from './restart.js'
-import { defaultSend, FULL_WAKE_AGENTS } from './wake.js'
+import { defaultSend, FULL_WAKE_AGENTS, sendPhoneAnswer } from './wake.js'
 
 // Approval by a tap on Forces's phone (Desk directive R19, 26 Dec 2026).
 //
@@ -53,6 +53,8 @@ export interface ApprovalOptions {
   /** Every other push. */
   push?: Push
   mail?: typeof defaultSend
+  /** The mail about a tap, which the Desk chat is told of; every other mail here is silent. */
+  answer?: typeof sendPhoneAnswer
   record?: typeof recordEvent
   /** Runs an approved gh command and returns its output; tests replace it. */
   gh?: (args: string[], cwd: string) => Promise<string>
@@ -201,7 +203,7 @@ export async function runApprovals(o: ApprovalOptions): Promise<void> {
   const { root, signal } = o, offers = new Offers()
   const agents = o.agents ?? Object.keys(FULL_WAKE_AGENTS)
   const vars = o.vars ?? (() => parseEnv(readFileSync(repoPath('.env.local'))))
-  const notify = o.notify ?? notifyForces, push: Push = o.push ?? pushForces, mail = o.mail ?? defaultSend, record = o.record ?? recordEvent
+  const notify = o.notify ?? notifyForces, push: Push = o.push ?? pushForces, mail = o.mail ?? defaultSend, answer = o.answer ?? sendPhoneAnswer, record = o.record ?? recordEvent
   const gh = o.gh ?? runGh, startedAt = o.startedAt ?? new Date(Date.now() - process.uptime() * 1000).toISOString()
   const retryAt = new Map<string, number>()
   const stream: { stop?: AbortController } = {}
@@ -217,8 +219,12 @@ export async function runApprovals(o: ApprovalOptions): Promise<void> {
     await record({ kind: 'approval', source: 'daemon:approvals', payload: { ask, what, at }, dedupKey: `approval:${ask}:${at}:${what}` }).catch(problem('event'))
   }
   const tell = (title: string, message: string, key: string, priority = 4): Promise<void> => push({ title, message, priority, tags: ['bion', ...(priority > 4 ? ['warning'] : [])] }, `approval:${key}`)
-  const mailDesk = (offer: Offer, outcome: string, result: string): Promise<void> =>
-    mail(offer.agent, 'report', `Phone answer to ${offer.ask.id}: ${outcome}. See result.`, { request: `${offer.ask.id}: ${offer.ask.action}`, outcome, result, 'asked-by': offer.ask.from }).catch(problem('mail'))
+  const about = (offer: Offer, outcome: string, result: string): Record<string, string> => ({ request: `${offer.ask.id}: ${offer.ask.action}`, outcome, result, 'asked-by': offer.ask.from })
+  /** What a tap came to. The mail first: its notice must be there when the push is marked as sent. */
+  const answered = async (m: NtfyMessage, offer: Offer, outcome: string, result: string, title: string, message: string, priority?: number): Promise<void> => {
+    await answer(offer.agent, `Phone answer to ${offer.ask.id}: ${outcome}. See result.`, about(offer, outcome, result), `approval:done:${m.id}`).catch(problem('mail'))
+    await tell(title, message, `done:${m.id}`, priority)
+  }
 
   /** Closed without a tap: what it asks for is so already. */
   const already = async (agent: string, ask: Ask, why: string): Promise<void> => {
@@ -239,8 +245,7 @@ export async function runApprovals(o: ApprovalOptions): Promise<void> {
     const now = readAsks(agent, root).find((a) => a.id === ask.id)
     if (!yes && now?.status === 'open') {
       closeAsk(agent, ask.id, 'refused', 'Forces tapped NO on the phone.', root)
-      await tell('Bion: refused', `${ask.id} is refused. Nothing ran.`, `done:${m.id}`)
-      return mailDesk(offer, 'refused', 'Forces tapped NO on the phone.')
+      return answered(m, offer, 'refused', 'Forces tapped NO on the phone.', 'Bion: refused', `${ask.id} is refused. Nothing ran.`)
     }
     let result: string
     try {
@@ -261,13 +266,11 @@ export async function runApprovals(o: ApprovalOptions): Promise<void> {
       const why = safeLine((err as { stderr?: string }).stderr?.trim() || (err as Error).message, 300)
       await log(ask.id, `NOT done: ${why}`)
       try { setPhone(agent, ask.id, 'spent', root) } catch (e) { problem('ask')(e) }
-      await tell(yes ? 'Bion: approved, but NOT done' : 'Bion: NO came too late', `${ask.id}: ${why}`, `done:${m.id}`, 5)
-      return mailDesk(offer, 'failed', `Forces tapped ${said} on the phone, but: ${why}`)
+      return answered(m, offer, 'failed', `Forces tapped ${said} on the phone, but: ${why}`, yes ? 'Bion: approved, but NOT done' : 'Bion: NO came too late', `${ask.id}: ${why}`, 5)
     }
     await log(ask.id, result)
     try { closeAsk(agent, ask.id, 'done', `Forces tapped YES on the phone. ${result}`, root) } catch (err) { problem('ask')(err) }
-    await tell('Bion: done', `${ask.id}: ${result}`, `done:${m.id}`)
-    return mailDesk(offer, 'done', `Forces tapped YES on the phone. ${result}`)
+    return answered(m, offer, 'done', `Forces tapped YES on the phone. ${result}`, 'Bion: done', `${ask.id}: ${result}`)
   }
 
   const offer = async (agent: string, ask: Ask, url: string): Promise<void> => {
@@ -327,7 +330,7 @@ export async function runApprovals(o: ApprovalOptions): Promise<void> {
       offers.end(x, 'expired')
       setPhone(x.agent, x.ask.id, 'expired', root)
       await log(x.ask.id, 'expired without a tap')
-      await mailDesk(x, 'expired', `No tap in time. Nothing ran. To send it again: bion lane phone ${x.agent} ${x.ask.id}`)
+      await mail(x.agent, 'report', `No phone answer to ${x.ask.id}: expired. See result.`, about(x, 'expired', `No tap in time. Nothing ran. To send it again: bion lane phone ${x.agent} ${x.ask.id}`)).catch(problem('mail'))
     }
     for (const agent of agents) {
       const open = openAsks(agent, root), drills = open.filter((a) => a.action === APPROVAL_DRILL)

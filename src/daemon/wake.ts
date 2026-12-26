@@ -11,6 +11,7 @@ import { adoptWorkingWindow, claimLane, laneHolder, releaseRound, tag } from '..
 import { isHeld, isStopped, liveWakeRun, patchWakeRecord, readWakeRecord, standingParks, type WakeProfile, type WakeRun } from '../core/wakeRecord.js'
 import { env as bionEnv } from '../env.js'
 import { listBox } from '../mailbox/mailbox.js'
+import { hold } from '../notify/delivery.js'
 import { pushForces } from '../notify/push.js'
 import { PUSH_AGENTS } from '../core/guardedPush.js'
 import type { Executor } from '../db/pool.js'
@@ -260,10 +261,21 @@ function killTree(child: WakeChild): void {
 
 const RETRY_MS = [15 * 60_000, 60 * 60_000, 3 * 60 * 60_000]
 
+/** The daemon's own packets: they never live-notify (Desk 11 Dec spec, rule A). Its only notifies are the FAULT line below and sendPhoneAnswer. */
 export async function defaultSend(agent: string, intent: string, note: string, fields: Record<string, string>): Promise<void> {
   const { sendMail } = await import('../cli/mail.js')
-  // daemon packets never live-notify (Desk 11 Dec spec, rule A); the FAULT line below is the daemon's only notify
   await sendMail({ from: agent, to: deskFor(agent), intent, refs: [], fields: { ...fields, 'sent-by': `${agent}/daemon`, at: new Date().toISOString() }, note }) // `at`: an identical packet would be dropped as a duplicate
+}
+
+/** Forces's answer to an ask, given on the phone. It is content, not a daemon packet: the Desk's next step waits for it (Desk mail 63e4b952,
+ *  26 Dec 2026: the first one came silently, and Desk and Kov each waited for the other). So its line is owed like that of any report, and the
+ *  daemon's next tick types it. `pushKey`: the phone push of the same outcome, which counts as this notice's second leg. */
+export async function sendPhoneAnswer(agent: string, note: string, fields: Record<string, string>, pushKey: string): Promise<void> {
+  const { sendMail, liveNotifyLine } = await import('../cli/mail.js')
+  const at = new Date().toISOString()
+  const args = { from: agent, to: deskFor(agent), intent: 'report', refs: [], fields: { ...fields, 'sent-by': `${agent}/phone`, at }, note } // not .../daemon: the backstop covers it too
+  const r = await sendMail(args), line = liveNotifyLine(args, r.message.id)
+  if (line) hold({ id: r.message.id, from: agent, to: args.to, intent: args.intent, line, at, pushKey, packet: basename(r.path) })
 }
 
 async function defaultNotify(line: string): Promise<void> {

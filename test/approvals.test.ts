@@ -19,7 +19,7 @@ const until = async (ok: () => boolean, ms = 15_000): Promise<void> => {
 let kept: { id: string; time: number; event: string; message: string }[] = [], methods: string[] = []
 const streams = new Set<ServerResponse>()
 let server: Server, url = '', root = '', repo = '', bare = '', stop: AbortController, done: Promise<void>
-let offers: { input: NotifyInput; actions: NtfyAction[] }[] = [], pushes: NotifyInput[] = [], mails: { agent: string; fields: Record<string, string> }[] = [], said: string[] = []
+let offers: { input: NotifyInput; actions: NtfyAction[] }[] = [], pushes: NotifyInput[] = [], mails: { agent: string; fields: Record<string, string> }[] = [], said: string[] = [], rung: string[] = []
 const git = (cwd: string, ...a: string[]): string => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
 const commit = (name: string): string => { writeFileSync(join(repo, name), name); git(repo, 'add', '.'); git(repo, 'commit', '-q', '-m', name); return git(repo, 'rev-parse', 'HEAD') }
 const remoteHead = (): string => git(bare, 'rev-parse', 'main')
@@ -29,7 +29,7 @@ function start(over: Partial<ApprovalOptions> = {}): void {
   done = runApprovals({
     signal: stop.signal, root, agents: ['kov3'], lookMs: 10, times: { idleMs: 5_000, maxPauseMs: 60, firstPauseMs: 10, rereadMs: 40 }, vars: () => ({ BION_NTFY_APPROVALS: url }),
     notify: async (input, o) => { offers.push({ input, actions: o.actions! }); return { sent: true, dryRun: false, status: 200 } },
-    push: async (i) => { pushes.push(i) }, mail: async (agent, _i, _n, fields) => { mails.push({ agent, fields }) }, record: (async () => ({})) as never, ...over,
+    push: async (i) => { pushes.push(i) }, mail: async (agent, _i, _n, fields) => { mails.push({ agent, fields }) }, answer: async (agent, _n, fields, pushKey) => { rung.push(pushKey); mails.push({ agent, fields }) }, record: (async () => ({})) as never, ...over,
   })
 }
 /** What the phone does with a button. */
@@ -39,7 +39,7 @@ const get = (id: string) => readAsks('kov3', root).find((a) => a.id === id)!
 const faults = (): NotifyInput[] => pushes.filter((p) => /FAULT/.test(p.title))
 
 beforeEach(async () => {
-  kept = []; methods = []; offers = []; pushes = []; mails = []; said = []
+  kept = []; methods = []; offers = []; pushes = []; mails = []; said = []; rung = []
   root = mkdtempSync(join(tmpdir(), 'bion-appr-')); repo = mkdtempSync(join(tmpdir(), 'bion-repo-')); bare = mkdtempSync(join(tmpdir(), 'bion-bare-'))
   for (const m of ['log', 'error'] as const) vi.spyOn(console, m).mockImplementation((...a) => { said.push(a.join(' ')) })
   git(bare, 'init', '-q', '--bare', '-b', 'main'); git(repo, 'init', '-q', '-b', 'main'); git(repo, 'remote', 'add', 'origin', bare)
@@ -78,6 +78,7 @@ describe('a tap on the phone', () => {
     expect(remoteHead()).toBe(sha)
     expect(get(a.id)).toMatchObject({ status: 'done' })
     expect(mails[0]).toMatchObject({ agent: 'kov3', fields: { outcome: 'done' } })
+    expect(rung).toEqual(['approval:done:m0']) // the Desk chat is told
     await tap('YES'); await tap('NO')
     await until(() => faults().length === 2)
     expect(faults()[0]!.message).toMatch(/already used/)
@@ -90,6 +91,7 @@ describe('a tap on the phone', () => {
     await tap('NO')
     await until(() => mails.length === 1)
     expect(get(a.id)).toMatchObject({ status: 'refused' })
+    expect(rung).toHaveLength(1)
     expect(remoteHead()).toBe(before)
   })
   it('an unknown and an expired token do nothing and fault', async () => {
@@ -100,6 +102,8 @@ describe('a tap on the phone', () => {
     await until(() => faults().length === 1)
     expect(faults()[0]!.message).toMatch(/unknown token/)
     await until(() => get(a.id).phone === 'expired')
+    await until(() => mails.length === 1)
+    expect(rung).toEqual([]) // nobody answered: a silent daemon packet
     await tap('YES')
     await until(() => faults().length === 2)
     expect(faults()[1]!.message).toMatch(/expired/)
@@ -116,6 +120,7 @@ describe('a tap on the phone', () => {
     await tap('YES')
     await until(() => mails.length === 1)
     expect(mails[0]!.fields).toMatchObject({ outcome: 'failed', result: expect.stringMatching(/changed after/) })
+    expect(rung).toHaveLength(1)
     expect(remoteHead()).toBe(before)
     expect(get(a.id)).toMatchObject({ status: 'open', phone: 'spent' })
   })

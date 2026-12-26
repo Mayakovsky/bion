@@ -78,7 +78,7 @@ function record(packet: string, root?: string): void {
 export const NOTIFY_INTENTS = new Set(['report', 'answer', 'question', 'blocked', 'need', 'ready', 'done'])
 
 /** Unread content packets that nobody ever owed a notice for, made into held notices. A read packet has reached its Desk. Left out by
- *  rule: the daemon's own packets (`sent-by` .../daemon) and mail between Desks (no `sent-by`; every implementer's mail has one). */
+ *  rule: the daemon's own packets (`sent-by` .../daemon; a phone answer is .../phone, and counts) and mail between Desks (no `sent-by`; every implementer's mail has one). */
 export function adoptUnnoticed(desks: readonly string[], opts: { root?: string; mailRoot?: string; now?: number } = {}): Held[] {
   const { root, mailRoot, now = Date.now() } = opts
   if (!existsSync(recordFile(root))) { // first run: older mail had other rules
