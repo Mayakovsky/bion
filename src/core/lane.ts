@@ -44,6 +44,8 @@ export interface Ask {
   /** Approval by a tap on Forces's phone (daemon/approvals.ts). wanted: the daemon is to send it; offered: it is on the phone;
    *  expired or spent: over, and only `bion lane phone` sends it again. Nothing here approves anything: what counts is in the daemon's memory. */
   phone?: 'wanted' | 'offered' | 'expired' | 'spent'
+  /** When `phone` last changed. */
+  phoneAt?: string
 }
 
 /** A holder no hook has touched for this long is a session that died, or was interrupted, without a word. */
@@ -190,17 +192,19 @@ export function adoptWorkingWindow(agent: string, root?: string, now = Date.now(
 
 // ---------- what a round asks of the window ----------
 
-/** scripts/restart-daemon.ps1; with -RotateLogins it also makes new database passwords while the daemon is down. */
+/** Restarts the daemon once no round runs (daemon/restart.ts). */
 export const RESTART_DAEMON = 'restart-daemon'
 /** Does nothing: an ask to test the way to the phone and back with. */
 export const APPROVAL_DRILL = 'approval-drill'
-/** What a tap on the phone can fire. `gh` and restarts stay with the window. */
-export const phoneable = (action: string): boolean => action === APPROVAL_DRILL || /^git push /.test(action)
 /** Why `action` may not be asked for, or null. One plain command: a push that adds commits, `gh`, or the daemon restart. */
 export function badAction(action: string): string | null {
   if (action === APPROVAL_DRILL) return null
-  if (action === RESTART_DAEMON || action === `${RESTART_DAEMON} -RotateLogins`) return null
+  if (action === RESTART_DAEMON) return null
+  // needs Forces at the PC anyway: the Claude app must be reopened right after
+  if (action === `${RESTART_DAEMON} -RotateLogins`) return 'a password rotation cannot be asked for: Forces runs scripts/restart-daemon.ps1 -RotateLogins himself'
+  if (action.length > 300) return 'too long to be shown whole on a phone'
   if (!/^[\w ./:@=,#-]+$/.test(action)) return 'one plain command only: no quotes, pipes, redirects or chaining'
+  if (/^gh auth( |$)/.test(action)) return 'gh auth handles logins and cannot be asked for'
   if (/^gh \S/.test(action)) return null
   if (!/^git push( |$)/.test(action)) return `only a git push, a gh command or ${RESTART_DAEMON} can be asked for`
   if (/ (-\w*[fd]\w*|--force\S*|--delete|--mirror|--prune|--no-verify|:\S+)( |$)/.test(action)) return 'a push that rewrites or deletes remote history, or skips the hooks, cannot be asked for'
@@ -216,8 +220,14 @@ export function addAsk(agent: string, ask: Pick<Ask, 'action' | 'cwd' | 'why' | 
   return locked(agent, root, () => {
     const all = readAsks(agent, root)
     const same = all.find((a) => a.status === 'open' && a.action === ask.action && a.cwd === ask.cwd)
-    if (same) return same
-    const made: Ask = { id: `ask-${randomUUID().slice(0, 6)}`, ...ask, at: new Date().toISOString(), status: 'open', ...(phoneable(ask.action) ? { phone: 'wanted' as const } : {}) }
+    const at = new Date().toISOString()
+    if (same) {
+      if (same.phone === 'wanted' || same.phone === 'offered') return same
+      const again: Ask = { ...same, phone: 'wanted', phoneAt: at } // its last offer is over: asked again, sent again
+      writeJson(file(agent, 'asks.json', root), all.map((a) => (a.id === same.id ? again : a)))
+      return again
+    }
+    const made: Ask = { id: `ask-${randomUUID().slice(0, 6)}`, ...ask, at, status: 'open', phone: 'wanted', phoneAt: at }
     writeJson(file(agent, 'asks.json', root), [...all.filter((a) => a.status === 'open'), ...all.filter((a) => a.status !== 'open').slice(-20), made])
     return made
   })
@@ -230,7 +240,16 @@ export function openAsk(agent: string, id: string, root?: string): Ask {
 }
 /** Where the phone side of an open ask stands. */
 export function setPhone(agent: string, id: string, phone: Ask['phone'], root?: string): void {
-  locked(agent, root, () => writeJson(file(agent, 'asks.json', root), readAsks(agent, root).map((x) => (x.id === id && x.status === 'open' ? { ...x, phone } : x))))
+  locked(agent, root, () => writeJson(file(agent, 'asks.json', root), readAsks(agent, root).map((x) => (x.id === id && x.status === 'open' ? { ...x, phone, phoneAt: new Date().toISOString() } : x))))
+}
+/** A restart that was asked for before the running daemon started has happened. */
+export const restartedSince = (a: Ask, startedAt: string | null | undefined): boolean => a.action === RESTART_DAEMON && !!startedAt && a.at < startedAt
+/** Open asks that no person can answer: not on the phone, and not about to be. A daemon round has no window anyone can type in, so
+ *  such an ask is a fault, not a wait (Forces, 26 Dec 2026). While a drill is on the phone the others rightly wait for it. */
+export function unanswerable(agent: string, o: { root?: string; now?: number; startedAt?: string | null; graceMs?: number } = {}): Ask[] {
+  const now = o.now ?? Date.now(), open = openAsks(agent, o.root).filter((a) => !restartedSince(a, o.startedAt))
+  if (open.some((a) => a.action === APPROVAL_DRILL && a.phone === 'offered')) return []
+  return open.filter((a) => a.phone === 'expired' || a.phone === 'spent' || (a.phone !== 'offered' && now - Date.parse(a.phoneAt ?? a.at) > (o.graceMs ?? 10 * 60_000)))
 }
 export function closeAsk(agent: string, id: string, status: 'done' | 'refused', result: string, root?: string): Ask {
   return locked(agent, root, () => {
