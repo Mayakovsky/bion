@@ -9,6 +9,7 @@ import { isDaemonAlive, readHeartbeat, heartbeatPath } from '../daemon/heartbeat
 import { notifyForces, type NotifyFn, type NotifyInput } from '../notify/ntfy.js'
 import { stateDir } from '../core/agentState.js'
 import { adoptUnnoticed, faultUndelivered } from '../notify/delivery.js'
+import { checkMirror } from '../notify/mirror.js'
 import { liveWakeRun, pidAlive } from '../core/wakeRecord.js'
 
 const execFileAsync = promisify(execFile)
@@ -404,6 +405,7 @@ if (isMain) {
     // a mail nobody was told about pages from here too: this check needs neither the daemon nor the database
     .finally(async () => { try { adoptUnnoticed(['desktop', 'desktop2', 'desktop3', 'desktop4']) } catch (err) { console.error('backstop scan failed:', (err as Error).message) } })
     .finally(() => faultUndelivered(notifyForces).then((lost) => { if (lost.length) console.log(`[check-heartbeat] comms fault: ${lost.length} notice(s) undelivered`) }, (err) => { console.error('comms fault push failed:', (err as Error).name) }))
+    .finally(() => checkMirror({ send: notifyForces, daemonAlive: isDaemonAlive(heartbeatPath(), STALE_MAX_AGE_MS) }).then((dead) => { if (dead.length) console.log(`[check-heartbeat] comms fault: no live ntfy stream for ${dead.join(', ')}`) }, (err) => { console.error('ntfy mirror check failed:', (err as Error).name) }))
     .then(() => process.exit(0))
     .catch((err) => {
       console.error('bion check-heartbeat failed:', err.message)
