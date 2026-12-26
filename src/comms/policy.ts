@@ -6,13 +6,15 @@ import { isPointer, parse } from './protocol.js'
 //
 //   chat   typed into the Desk chat (mail to a Desk only; a Kov is woken by any unread mail)
 //   waits  someone may be waiting for the Desk: unread or unanswered for 10 minutes it rings the phone (notify/stall.ts)
+//   reply  only a mail from the Desk ends that wait; for the others a poll does too (Desk ruling 5cb12714)
 //   phone  whoever sends it pushes to the phone at once
 //
 // An intent that is not here cannot be sent. A new one gets a line here first, so none is silent by accident.
 
-export interface Policy { chat: boolean; waits: boolean; phone: boolean; does: string }
+export interface Policy { chat: boolean; waits: boolean; phone: boolean; does: string; reply?: true }
 const rings = (does: string, phone = false): Policy => ({ chat: true, waits: true, phone, does })
 const silent = (does: string, phone = false): Policy => ({ chat: false, waits: false, phone, does })
+const asks = (does: string): Policy => ({ ...rings(does), reply: true })
 const order = rings('gives work or a ruling')
 
 export const POLICY: Readonly<Record<string, Policy>> = {
@@ -21,13 +23,13 @@ export const POLICY: Readonly<Record<string, Policy>> = {
   answer: rings('answers a question'),
   done: rings('reports a task finished'),
   closed: rings('reports a task finished'),
-  question: rings('asks the Desk'),
-  need: rings('asks the Desk for something'),
-  blocked: rings('says work has stopped; also the daemon\'s: a restart or stop that failed, an ask that cannot reach the phone'),
+  question: asks('asks the Desk'),
+  need: asks('asks the Desk for something'),
+  blocked: asks('says work has stopped; also the daemon\'s: a restart or stop that failed, an ask that cannot reach the phone'),
   ready: rings('says it waits for the next order'),
   escalate: rings('must reach Forces at once', true),
   queue: rings('gives the Desk a task (Auto Mode)'),
-  review: silent('a failing test or a finished watcher task; its sender rings the phone itself', true),
+  review: silent('a failing test or a finished watcher task. Ruled exception (Desk, 5cb12714): it asks the Desk, but its sender rings the phone itself', true),
   status: silent('plumbing: wakes, restart confirmations, hook notes, health lines'),
   ack: silent('says a mail arrived'),
   next: silent('progress, the work goes on'),
@@ -54,5 +56,8 @@ export function policyFor(intent: string): Policy {
 }
 /** The policy of a whole packet as it would lie in a box. */
 export const policyOfBody = (body: string): Policy => policyFor(isPointer(body) ? parse(body).intent : '')
+
+/** Only a mail answers it. */
+export const needsReply = (intent: string): boolean => Object.hasOwn(POLICY, intent) && !!POLICY[intent]!.reply
 /** For mail that is already there, older than the table or not readable: what nobody can classify counts as waiting. */
 export const mayWait = (intent: string): boolean => (Object.hasOwn(POLICY, intent) ? POLICY[intent]!.waits : true)

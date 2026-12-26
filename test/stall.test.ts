@@ -57,11 +57,22 @@ describe('something waits on a Desk that does not act', () => {
     mail('kov3', 'answer', null, t0 - min / 2, 'read')
     expect(await look(t0 + 11 * min)).toHaveLength(1)
     mail('desktop2', 'question', 'kov2/round x'); mail('kov2', 'answer', null, t0 + min)
-    const c = mail('desktop4', 'question', 'kov4/round x'); move('desktop4', c, 'read'); mail('desktop4', 'report', 'kov4/round x')
+    const c = mail('desktop4', 'ready', 'kov4/round x'); move('desktop4', c, 'read'); mail('desktop4', 'report', 'kov4/round x')
     expect(await look(t0 + 11 * min)).toEqual([])
     move('desktop3', a, 'read')
     const later = mail('desktop3', 'report', 'kov3/round x', Date.now() + min) // after the Desk's last act: a new wait
     expect(await look(Date.now() + 12 * min)).toMatchObject([{ key: later }])
+  })
+  it('a question, a need or a block that was only read still waits, also while the agent works; a mail ends it', async () => {
+    state('kov3', 'working')
+    const asked = ['question', 'need', 'blocked'].map((i) => mail('desktop3', i, 'kov3/round x'))
+    const rest = ['report', 'ready', 'done'].map((i) => mail('desktop3', i, 'kov3/round x'))
+    for (const id of [...asked, ...rest]) move('desktop3', id, 'read')
+    expect((await look(t0 + 11 * min)).map((s) => s.key).sort()).toEqual(asked.sort())
+    expect(await look(t0 + 30 * min)).toEqual([])
+    const again = mail('desktop3', 'question', 'kov3/round x', t0 + 40 * min); move('desktop3', again, 'read')
+    mail('kov3', 'answer', null, t0 + 45 * min)
+    expect(await look(t0 + 55 * min)).toEqual([])
   })
   it('all that waits goes in one ring; mail from before the net existed never does', async () => {
     mail('desktop3', 'report', 'kov3/round x', t0 - 5 * min)

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import { mayWait } from '../comms/policy.js'
+import { mayWait, needsReply } from '../comms/policy.js'
 import { parse } from '../comms/protocol.js'
 import { stateDir } from '../core/agentState.js'
 import { deskFor } from '../core/hookPackets.js'
@@ -13,13 +13,13 @@ import type { NotifyFn } from './ntfy.js'
 // without the database: does something wait on a Desk that has not acted for 10 minutes? Then Forces's phone says who is stuck on whom.
 // It does not ask who sent the mail or why the Desk is quiet: those questions are how each earlier net got its hole.
 //
-//   mail   a mail that waits (comms/policy.ts) lies unread in a Desk's box, whoever sent it
+//   mail   a mail that waits (comms/policy.ts) lies unread in a Desk's box, whoever sent it; a question, need or block also after it was read
 //   agent  an agent does not work, and the last such mail it sent, wherever that lies now, was a question or a block
 //   round  the same, and that mail was a report: its round is over and nobody has taken it up
 //
 // "Acted" is a mail the Desk sent or a poll that consumed mail, after the waiting mail came. Both are read off the files: a packet keeps
 // its write time when it is moved, and Windows stamps the move as its change time. A packet a poll threw out as forged (flagged/) was
-// not read by the Desk, so for that one only a mail counts. A file that cannot be read rings too. Each stall rings once.
+// not read by the Desk, so for that one only a mail counts, as for every question, need or block: reading it is no answer. A file that cannot be read rings too. Each stall rings once.
 
 export const STALL_MS = 10 * 60_000
 const DESKS = ['desktop', 'desktop2', 'desktop3', 'desktop4'], KOVS = ['kov', 'kov2', 'kov3', 'kov4']
@@ -61,11 +61,11 @@ export function findStalls(since: number, o: StallOptions = {}): Stall[] {
     const polled = Math.max(0, ...box.read.map((p) => p.moved))
     const wrote = Math.max(0, ...KOVS.filter((k) => deskFor(k) === desk).flatMap((k) => (['unread', 'read', 'flagged'] as const).flatMap((b) => packets(k, b)))
       .filter((p) => !p.by || p.agent === desk).map((p) => p.at))
-    const open = (p: Packet): boolean => p.at >= since && mayWait(p.intent) && !(wrote > p.at || (p.box !== 'flagged' && polled > p.at))
+    const open = (p: Packet): boolean => p.at >= since && mayWait(p.intent) && !(wrote > p.at || (p.box !== 'flagged' && !needsReply(p.intent) && polled > p.at))
     const add = (p: Packet, leg: Stall['leg'], who: string): void => {
       if (!out.some((s) => s.key === p.id)) out.push({ key: p.id, desk, who, leg, at: p.at, what: `${/^\w[\w-]*$/.test(p.intent) ? p.intent : 'unreadable mail'} ${p.id.slice(0, 8)}${p.by.endsWith('/daemon') ? ', sent by the daemon' : ''}` })
     }
-    for (const p of box.unread) if (open(p)) add(p, 'mail', p.agent || 'a sender that gives no name')
+    for (const p of [...box.unread, ...box.read.filter((x) => needsReply(x.intent))]) if (open(p)) add(p, 'mail', p.agent || 'a sender that gives no name')
     for (const kov of KOVS.filter((k) => deskFor(k) === desk)) {
       const state = join(stateDir(root), `${kov}.json`)
       let working = !!liveWakeRun(kov, root, now)
@@ -115,7 +115,7 @@ export async function faultStalled(send: NotifyFn, o: StallOptions = {}): Promis
   remember({ ...mem, rung }, o.root) // first: a memory that cannot be written must not ring every minute
   try {
     // ids only: a push leaves this machine
-    const r = await send({ title: 'Bion STALLED', message: `${lines.join('\n')}\n${fresh.some((s) => s.leg !== 'unreadable') ? 'The Desk has not polled or written since. Wake it: open its chat and say "poll".' : 'The Desk must look at it.'}`, priority: 5, tags: ['bion', 'warning'] })
+    const r = await send({ title: 'Bion STALLED', message: `${lines.join('\n')}\n${fresh.some((s) => s.leg !== 'unreadable') ? 'The Desk has not answered since. Wake it: open its chat and say "poll".' : 'The Desk must look at it.'}`, priority: 5, tags: ['bion', 'warning'] })
     if (!r.sent) {
       if (!r.dryRun) throw new Error(`ntfy refused the stall fault (${r.status}), trying again at the next check`)
       remember(mem, o.root)
