@@ -111,6 +111,8 @@ describe('wake profiles (Part A)', () => {
     expect(list('--add-dir')).toEqual([join('C:/dev', 'Northing'), join('C:/dev', 'bion')])
     expect(list('--allowedTools')).toEqual(['Bash', 'PowerShell', 'Read', 'Edit', 'Write', 'Glob', 'Grep'])
     expect(list('--disallowedTools')).toContain('Bash(git push:*)')
+    expect(fullWakePrompt('kov3')).toMatch(/bion lane push kov3.*You may not push in any other way/)
+    expect(fullWakePrompt('kov2')).not.toMatch(/lane push/)
     expect(fullWakePrompt('kov3')).toMatch(/stop time or hold.*--to desktop3.*Never restart the BionDaemon/s)
   })
 

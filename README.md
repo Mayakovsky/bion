@@ -130,6 +130,9 @@ checks it and runs exactly what it showed. While a drill is open, the agent's ot
 phone as a FAULT, from the heartbeat checker (`src/notify/askFault.ts`). Forces can still answer in a session he opened himself. Tokens last 4 hours. A used, old or
 unknown one does nothing and rings the phone. Log: `.bion/state/approvals.log`. Again after it expired: `bion lane phone <agent> <ask id>`;
 a test that fires nothing: `bion lane ask <agent> --action approval-drill --why "<text>"`.
+kov3 may push this repo's main without asking (Forces, 26 Dec 2026), only with `bion lane push kov3 --directive <id>` (`src/core/guardedPush.ts`): it refuses unless main is clean,
+the range has no secret and the suite is green, tells the phone, and logs to `.bion/state/pushes.log`. `--check` does all but the push. Raw `git push` stays denied in rounds.
+
 It cannot tell the phone from another program that knows the token, and every program on this Windows account can read the phone topic.
 
 Day-to-day CLIs (`tsx src/cli/*.ts`, wired as `pnpm` scripts): `status`, `task`, `mail`, `state`,

@@ -12,6 +12,7 @@ import { isHeld, isStopped, liveWakeRun, patchWakeRecord, readWakeRecord, standi
 import { env as bionEnv } from '../env.js'
 import { listBox } from '../mailbox/mailbox.js'
 import { pushForces } from '../notify/push.js'
+import { PUSH_AGENTS } from '../core/guardedPush.js'
 import type { Executor } from '../db/pool.js'
 
 const execFileAsync = promisify(execFile)
@@ -62,7 +63,7 @@ export function wakeProfile(agent: string, env: NodeJS.ProcessEnv = process.env)
 }
 /** acceptEdits plus this list; anything else (browser, connectors, desktop control) is refused, never asked. Not bypassPermissions. */
 export const FULL_ALLOWED_TOOLS = ['Bash', 'PowerShell', 'Read', 'Edit', 'Write', 'Glob', 'Grep']
-/** Guard rails under the lane rules: no push, no remote, no nested claude, no restart of the daemon that owns this process. */
+/** Guard rails under the lane rules: no raw push (kov3's standing authority is `bion lane push`, core/guardedPush.ts), no remote, no nested claude, no restart of the daemon that owns this process. */
 export const FULL_DENIED_TOOLS = ['git push', 'git remote add', 'gh', 'claude', 'schtasks /end /tn BionDaemon'].flatMap((c) => [`Bash(${c}:*)`, `PowerShell(${c}:*)`])
 
 export function fullWakePrompt(agent: string): string {
@@ -73,7 +74,8 @@ export function fullWakePrompt(agent: string): string {
     `Then run \`bion mail poll --as ${agent}\`, carry out each directive, and also any open task of yours that an earlier session left unfinished and nothing puts on hold. When you leave a task open on purpose until a later time or event, park it so the daemon does not wake you for it: \`bion task park <task id> --until <HH:MM> --why "<what it waits for>"\` (no --until: until new mail). ` +
     `Many old tasks were finished but never closed: look for the report before you take one up, and do not restart one untouched for over 3 days; name it to your desk instead. ` +
     `If you need an answer or a person, send \`bion mail send --from ${agent} --to ${deskFor(agent)} --intent question\` (or blocked) and stop. ` +
-    `You may not push or use gh; when a directive approves one, ask Forces for it: \`bion lane ask ${agent} --action "git push origin main" --in <repo> --why "<who approved it, and why>"\` (a gh command and restart-daemon work the same way). It goes to Forces's phone as YES and NO, and the daemon runs it on YES; never wait for a yes typed in this console, nobody can type in it. Say so in your report, and go on. ` +
+    (PUSH_AGENTS.includes(agent) ? `You have standing authority to push the bion repository, and only that one, with \`bion lane push ${agent} --directive <id>\`: it scans, tests, tells Forces's phone and logs by itself; when it refuses, nothing goes up and you say why in your report. ` : '') +
+    `You may not ${PUSH_AGENTS.includes(agent) ? 'push in any other way' : 'push'} or use gh; when a directive approves one, ask Forces for it: \`bion lane ask ${agent} --action "git push origin main" --in <repo> --why "<who approved it, and why>"\` (a gh command and restart-daemon work the same way). It goes to Forces's phone as YES and NO, and the daemon runs it on YES; never wait for a yes typed in this console, nobody can type in it. Say so in your report, and go on. ` +
     `Only when a mail from your desk carries the field restart-grant=yes, a daemon restart needs no tap: run \`bion lane restart ${agent} --grant <mail id>\` after your report; the daemon restarts itself once this round has ended. ` +
     `Report as your rules say, then close each finished task with \`--intent done --field task=<task id>\`. If the typed notify fails, the phone push goes out and the daemon types the line later: do not send it again. ` +
     `Never restart the BionDaemon task (this session runs inside it) and never start another claude process. Poll once more before you finish.`

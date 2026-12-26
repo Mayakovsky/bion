@@ -8,6 +8,9 @@ import { addAsk, setPhone, callerFromEnv, claimLane, closeAsk, laneHolder, lates
 import { liveWakeRun, patchWakeRecord, pidAlive } from '../core/wakeRecord.js'
 import { closePool, pool, type Executor } from '../db/pool.js'
 import { requestRestart } from '../daemon/restart.js'
+import { drainOutbox, enqueueOutbox } from '../db/outbox.js'
+import { guardedPush } from '../core/guardedPush.js'
+import { repoPath } from '../paths.js'
 import { IMPLEMENTER_IDS, requireLane, parseMailArgv, sendAndNotify, type SendArgs } from './mail.js'
 
 // `bion lane`: who holds an agent's lane, and the two ways across it (ruling ef03b037, 21 Dec 2026).
@@ -17,9 +20,10 @@ import { IMPLEMENTER_IDS, requireLane, parseMailArgv, sendAndNotify, type SendAr
 //   ask <agent> --action "<command>" --why "<text>" [--in <folder>]   a round asks Forces, on his phone, for one push, gh command or restart-daemon
 //   phone <agent> <ask id>                           send an open request to Forces's phone again; a new one goes by itself
 //   restart <agent> --grant <mail id>                a daemon restart the desk granted (field restart-grant=yes): the daemon does it when no round runs
+//   push <agent> --directive <id> [--check]           the guarded push of Bion's main, for an agent with standing authority (core/guardedPush.ts)
 //   done|refuse <agent> <ask id> --result "<text>"   Forces answers in a window he opened himself; the desk is mailed
 
-const USAGE = `usage: bion lane status [agent] | take <agent> | release <agent> | ask <agent> --action "<git push ...|gh ...|restart-daemon>" --why "<text>" [--in <folder>] | phone <agent> <ask id> | restart <agent> --grant <mail id> | done <agent> <ask id> --result "<text>" | refuse <agent> <ask id> --result "<text>"`
+const USAGE = `usage: bion lane status [agent] | take <agent> | release <agent> | ask <agent> --action "<git push ...|gh ...|restart-daemon>" --why "<text>" [--in <folder>] | phone <agent> <ask id> | restart <agent> --grant <mail id> | push <agent> --directive <id> [--check] | done <agent> <ask id> --result "<text>" | refuse <agent> <ask id> --result "<text>"`
 
 export interface LaneDeps {
   root?: string
@@ -120,6 +124,14 @@ async function main(): Promise<void> {
     if (a.phone === 'offered') throw new Error(`${id} is on the phone already`)
     setPhone(agent!, id, 'wanted')
     console.log(`${id}: the daemon sends it to Forces's phone within seconds. A tap there answers it; the outcome goes to ${deskFor(agent!)} by mail.`)
+  } else if (cmd === 'push') {
+    if (!flags.directive || flags.directive === 'true') throw new Error(USAGE)
+    requireLane(known(agent), 'push', undefined, me)
+    const tell = async (title: string, message: string, key: string): Promise<void> => { // unlike pushForces, throws when it cannot be queued
+      await enqueueOutbox({ kind: 'notify', payload: { title, message, priority: 3, tags: ['bion'] }, dedupKey: key }, pool())
+      await drainOutbox().catch(() => {})
+    }
+    console.log(await guardedPush({ agent: agent!, by: me ? tag(agent!, me) : `${agent}/shell`, directive: flags.directive, repo: repoPath(), tell, check: flags.check === 'true' }))
   } else if (cmd === 'restart') {
     if (!flags.grant) throw new Error(USAGE)
     requireLane(known(agent), 'restart the daemon', undefined, me)
