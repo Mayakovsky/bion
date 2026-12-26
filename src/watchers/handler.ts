@@ -1,4 +1,5 @@
 import { recordEvent } from '../core/events.js'
+import { query } from '../db/pool.js'
 import { onTestFailure, reactiveMode, type ReactiveDeps, type ReactiveMode, type ReactiveOutcome } from '../loop/reactive.js'
 import { collectKovCost } from '../cost/kovCollector.js'
 import type { BionEvent } from '../core/types.js'
@@ -34,6 +35,12 @@ export async function handleTestSignal(
   const mode = deps.mode ?? reactiveMode()
   const source = opts.source ?? 'watcher:test'
   const dedupPrefix = opts.dedupPrefix ?? 'test'
+  // A local run is its file and mtime. The branch is only what lay in the folder when it was read: after a restart on another branch the
+  // same saved failure was a new event and rang the phone again (26 Dec 2026). Looked up, not keyed: the keys on record keep their form.
+  if (source === 'watcher:test' && (await query(
+    `SELECT 1 FROM events WHERE kind IN ('test.failed', 'test.passed') AND source = $1 AND payload->>'repo' = $2 AND payload->>'runId' = $3 LIMIT 1`,
+    [source, signal.repo, signal.runId],
+  )).rows.length) return { duplicate: true, passed: signal.passed, mode, dispatched: false }
   const { deduped } = await recordEvent({
     kind: signal.passed ? 'test.passed' : 'test.failed',
     source,

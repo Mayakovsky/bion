@@ -157,6 +157,25 @@ describe('pollTests — file-drop + poll', () => {
   })
 })
 
+describe('a saved result is one result, whatever branch lies in the folder', () => {
+  it('a failed result left on disk does not ring again after a restart on another branch; a new failure does', async () => {
+    const dir = freshRepo(), name = `stale-${randomUUID()}`, repos: RepoRef[] = [{ name, path: dir }]
+    const rung: string[] = []
+    const deps: ReactiveDeps = { ...testDeps(join(tmpdir(), `bion-mail-${randomUUID()}`)), notify: async (i) => { rung.push(i.title); return { sent: true, dryRun: true } } }
+    const failures = async (): Promise<number> => Number((await query<{ n: string }>(`SELECT count(*)::text AS n FROM events WHERE kind = 'test.failed' AND payload->>'repo' = $1`, [name])).rows[0]!.n)
+    git(dir, ['checkout', '-q', '-b', 'feature'])
+    writeResult(dir, vitestJson({ total: 1, failed: 1 }))
+    await pollTests(repos, createTestPollState(), deps)
+    expect([await failures(), rung.length]).toEqual([1, 1])
+    git(dir, ['checkout', '-q', '-b', 'other'])
+    await pollTests(repos, createTestPollState(), deps) // a new state is what a restart leaves
+    expect([await failures(), rung.length]).toEqual([1, 1])
+    writeResult(dir, vitestJson({ total: 1, failed: 1 }), 5000)
+    await pollTests(repos, createTestPollState(), deps)
+    expect([await failures(), rung.length]).toEqual([2, 2])
+  })
+})
+
 describe('pollTests dedup key is namespaced by repo', () => {
   it('the same branch+runId shape in two different repos records two distinct events', async () => {
     const dirX = freshRepo()

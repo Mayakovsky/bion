@@ -154,8 +154,8 @@ for ($i = 1; $i -le $Attempts; $i++) {
     # proof: the Send button is gone or the box is empty once the message left
     $after = Find-ByName $win 'Send message' ([System.Windows.Automation.ControlType]::Button)
     if ($after -and $after.Current.IsEnabled) { throw 'Send button still active after click' }
-    Say "live-notify sent (attempt $i$ended$carried): $Text [into: $($win.Current.Name)]"
     Clear-DraftSeen $DraftState
+    Say "live-notify sent (attempt $i$ended$carried): $Text [into: $($win.Current.Name)]"
     exit 0
   } catch {
     Say "live-notify attempt $i/$Attempts failed$($ended): $($_.Exception.Message)"
