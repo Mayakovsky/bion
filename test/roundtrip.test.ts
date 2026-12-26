@@ -3,9 +3,9 @@ import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readFileSync, existsSync } from 'node:fs'
+import { send } from '../src/core/send.js'
 import {
   record,
-  send,
   queryState,
   routePacket,
   drainOutbox,
@@ -60,7 +60,7 @@ describe('mailbox per-project scoping — real DB round-trip (build-and-prove-cl
     const recipient = 'scratch-d150-recipient'
     const project = 'scratch-d150-project'
     const token = `zscoped${randomUUID().replace(/-/g, '').slice(0, 10)}`
-    const body = `# scoped packet ${token}\nreal round-trip proof`
+    const body = `@intent status\n@field scoped=packet ${token}\nreal round-trip proof`
 
     // 1. write + register: one real DB transaction (row + outbox entry), then drain materializes
     // the real file — the same production path routePacket()/BaseAdapter.dispatch() use.
@@ -112,14 +112,14 @@ describe('mailbox per-project scoping — real DB round-trip (build-and-prove-cl
     const flat = await routePacket({
       sender: 'kov',
       recipient,
-      body: `flat packet ${tokenFlat}`,
+      body: `@intent status\n@field flat=${tokenFlat}`,
       origin: 'kov',
       mailRoot: root, // no project — the historical flat shape
     })
     const scoped = await routePacket({
       sender: 'kov',
       recipient,
-      body: `scoped packet ${tokenScoped}`,
+      body: `@intent status\n@field scoped=${tokenScoped}`,
       origin: 'kov',
       project: 'scratch-d150-project-2',
       mailRoot: root,

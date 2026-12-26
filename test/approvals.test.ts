@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } fro
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { addAsk, closeAsk, readAsks, setPhone, unanswerable } from '../src/core/lane.js'
+import { POLICY } from '../src/comms/policy.js'
 import { approvalsTopic, planPush, runApprovals, type ApprovalOptions } from '../src/daemon/approvals.js'
 import { readRestart, restartTick } from '../src/daemon/restart.js'
 import { faultUnanswerable } from '../src/notify/askFault.js'
@@ -29,7 +30,7 @@ function start(over: Partial<ApprovalOptions> = {}): void {
   done = runApprovals({
     signal: stop.signal, root, agents: ['kov3'], lookMs: 10, times: { idleMs: 5_000, maxPauseMs: 60, firstPauseMs: 10, rereadMs: 40 }, vars: () => ({ BION_NTFY_APPROVALS: url }),
     notify: async (input, o) => { offers.push({ input, actions: o.actions! }); return { sent: true, dryRun: false, status: 200 } },
-    push: async (i) => { pushes.push(i) }, mail: async (agent, _i, _n, fields) => { mails.push({ agent, fields }) }, answer: async (agent, _n, fields, pushKey) => { rung.push(pushKey); mails.push({ agent, fields }) }, record: (async () => ({})) as never, ...over,
+    push: async (i) => { pushes.push(i) }, mail: async (agent, intent, _n, fields, pushKey) => { if (POLICY[intent]!.chat) rung.push(pushKey ?? 'no push'); mails.push({ agent, fields }) }, record: (async () => ({})) as never, ...over,
   })
 }
 /** What the phone does with a button. */
@@ -103,7 +104,7 @@ describe('a tap on the phone', () => {
     expect(faults()[0]!.message).toMatch(/unknown token/)
     await until(() => get(a.id).phone === 'expired')
     await until(() => mails.length === 1)
-    expect(rung).toEqual([]) // nobody answered: a silent daemon packet
+    expect(rung).toEqual(['no push']) // the Desk is told that no answer came
     await tap('YES')
     await until(() => faults().length === 2)
     expect(faults()[1]!.message).toMatch(/expired/)

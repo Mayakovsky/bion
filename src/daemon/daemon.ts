@@ -24,6 +24,7 @@ import { stopTick } from './stop.js'
 import { liveWakeRun } from '../core/wakeRecord.js'
 import { pushForces, sendOrThrow } from '../notify/push.js'
 import { redeliver, type TypeLine } from '../notify/delivery.js'
+import { watchChecker, type CheckerWatch } from '../notify/machine.js'
 import type { NotifyFn } from '../notify/ntfy.js'
 import { runApprovals, type ApprovalOptions } from './approvals.js'
 import { runMirror, type MirrorOptions } from '../notify/mirror.js'
@@ -68,6 +69,8 @@ export interface DaemonOptions {
   network?: NetworkWait
   /** Types a held notice into the Claude window (delivery.ts). Off unless given (tests); the real daemon passes typeLine. */
   typeHeld?: TypeLine
+  /** Rings when the heartbeat checker stops running (machine.ts). Off unless given (tests); the real daemon passes notifyForces. */
+  watchChecker?: NotifyFn
   /** Copies what the phone sees to .bion/ntfy (mirror.ts). Off unless given (tests); the real daemon passes {}. */
   mirror?: Omit<MirrorOptions, 'signal'>
   /** Approval by a tap on the phone (approvals.ts). Off unless given (tests); the real daemon passes {}. */
@@ -87,6 +90,7 @@ const testPollState = createTestPollState()
 const ciPollState = createCIPollState()
 const kovWatchState = createKovWatchState()
 const wakeState = createWakeState()
+const checkerWatch: CheckerWatch = {}
 let typing = false
 function watchedRepos(): RepoRef[] {
   return discoverRepos(env.devRoot)
@@ -105,6 +109,8 @@ function currentHeartbeat(): Heartbeat {
 
 /** One daemon iteration: drain durable intents, poll watchers, run the tick hook, heartbeat. */
 export async function tick(n: number, opts: DaemonOptions = {}): Promise<Heartbeat> {
+  // first, and not through the database: the tick below ends early when that is gone
+  if (opts.watchChecker) await watchChecker(checkerWatch, opts.watchChecker).then((r) => { if (r === 'rang' || r === 'back') console.log(`[daemon] heartbeat checker: ${r}`) }, (err) => console.error('[daemon] checker watch failed, will retry:', (err as Error).name))
   try {
     await drainOutbox({ notify: sendOrThrow }) // pending publishes/notifies; safe no-op when the queue is empty
   } catch (err) {
@@ -345,7 +351,8 @@ if (isMain) {
   // Real daemon: each tick also runs usage check + one Auto Mode step (default shadow: logs, no dispatch).
   const { autoTick } = await import('../auto/autoMode.js')
   const { typeLine } = await import('../cli/mail.js')
-  runDaemon({ network: {}, kovWatch: {}, wake: {}, mirror: {}, approvals: {}, typeHeld: typeLine, onTick: () => autoTick({}) }).catch((err) => {
+  const { notifyForces } = await import('../notify/ntfy.js')
+  runDaemon({ network: {}, kovWatch: {}, wake: {}, mirror: {}, approvals: {}, typeHeld: typeLine, watchChecker: (i) => notifyForces(i), onTick: () => autoTick({}) }).catch((err) => {
     console.error('[daemon] fatal:', err)
     process.exit(1)
   })

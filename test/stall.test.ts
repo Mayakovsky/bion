@@ -1,0 +1,102 @@
+import { beforeEach, describe, expect, it } from 'vitest'
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, utimesSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { heldNotices, hold } from '../src/notify/delivery.js'
+import type { NotifyInput } from '../src/notify/ntfy.js'
+import { faultStalled, STALL_MS } from '../src/notify/stall.js'
+
+// Packets are written an hour in the past; the moves below stamp the real present, as a poll does.
+const min = 60_000
+let root = '', mailRoot = '', t0 = 0, n = 0, rings: NotifyInput[] = []
+const send = async (i: NotifyInput) => { rings.push(i); return { sent: true, dryRun: false, status: 200 } }
+const look = (at: number, how = send as Parameters<typeof faultStalled>[0]) => faultStalled(how, { root, mailRoot, now: at })
+const file = (who: string, box: string, id: string): string => { mkdirSync(join(mailRoot, who, box), { recursive: true }); return join(mailRoot, who, box, `${id}.md`) }
+const mail = (to: string, intent: string, by: string | null, at = t0, box = 'unread'): string => {
+  const id = `m${++n}-test-packet`, p = file(to, box, id)
+  writeFileSync(p, `@intent ${intent}\n${by ? `@field sent-by=${by}\n` : ''}@note private words\n`)
+  utimesSync(p, at / 1000, at / 1000)
+  return id
+}
+const state = (agent: string, s: string): void => writeFileSync(join(root, `${agent}.json`), JSON.stringify({ agent, state: s }))
+const move = (who: string, id: string, to: string): void => renameSync(file(who, 'unread', id), file(who, to, id))
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'bion-stall-')); mailRoot = join(root, 'mail'); rings = []; t0 = Date.now() - 60 * min
+  writeFileSync(join(root, 'stall.json'), JSON.stringify({ since: new Date(t0 - min).toISOString(), rung: [] }))
+})
+
+describe('something waits on a Desk that does not act', () => {
+  it('26 Dec, replayed: a phone answer sent by the daemon lies unread while the agent waits; one ring within a check of 10 minutes, ids only', async () => {
+    const id = mail('desktop3', 'report', 'kov3/daemon')
+    state('kov3', 'idle')
+    expect(await look(t0 + STALL_MS)).toEqual([])
+    expect(await look(t0 + STALL_MS + min)).toMatchObject([{ key: id, who: 'kov3', desk: 'desktop3' }])
+    expect(await look(t0 + STALL_MS + 2 * min)).toEqual([])
+    expect(rings).toHaveLength(1)
+    expect(rings[0]!.message).toMatch(new RegExp(`^kov3 waits on desktop3 for 11 min: report ${id.slice(0, 8)}, sent by the daemon\\.`))
+    expect(rings[0]!.message).not.toContain('private')
+  })
+  it('any sender, any Desk, an intent nobody knows; never plumbing; the agent at work does not hide its unread mail', async () => {
+    state('kov3', 'working')
+    const loud = [mail('desktop3', 'report', 'kov3/round x'), mail('desktop', 'question', null), mail('desktop2', 'odd-news', 'kov2/round x'), mail('desktop4', 'question', 'desktop3')]
+    mail('desktop3', 'status', 'kov3/daemon'); mail('desktop', 'review', null)
+    expect((await look(t0 + 11 * min)).map((s) => s.key).sort()).toEqual(loud.sort())
+    expect(rings).toHaveLength(1)
+  })
+  it('an agent that asked, or a round that reported, rings also when the poll threw the mail out; not while the agent works', async () => {
+    const q = mail('desktop3', 'blocked', 'kov3/round x'), r = mail('desktop2', 'report', 'kov2/round x')
+    move('desktop3', q, 'flagged'); move('desktop2', r, 'flagged')
+    state('kov3', 'working'); state('kov2', 'working')
+    expect(await look(t0 + 11 * min)).toEqual([])
+    state('kov3', 'idle'); state('kov2', 'down')
+    expect((await look(t0 + 12 * min)).map((s) => [s.key, s.leg]).sort()).toEqual([[q, 'agent'], [r, 'round']].sort())
+  })
+  it('a poll that took mail, or a mail from the Desk, is an act; one before the mail came is not', async () => {
+    const a = mail('desktop3', 'report', 'kov3/round x')
+    mail('kov3', 'answer', null, t0 - min / 2, 'read')
+    expect(await look(t0 + 11 * min)).toHaveLength(1)
+    mail('desktop2', 'question', 'kov2/round x'); mail('kov2', 'answer', null, t0 + min)
+    const c = mail('desktop4', 'question', 'kov4/round x'); move('desktop4', c, 'read'); mail('desktop4', 'report', 'kov4/round x')
+    expect(await look(t0 + 11 * min)).toEqual([])
+    move('desktop3', a, 'read')
+    const later = mail('desktop3', 'report', 'kov3/round x', Date.now() + min) // after the Desk's last act: a new wait
+    expect(await look(Date.now() + 12 * min)).toMatchObject([{ key: later }])
+  })
+  it('all that waits goes in one ring; mail from before the net existed never does', async () => {
+    mail('desktop3', 'report', 'kov3/round x', t0 - 5 * min)
+    mail('desktop3', 'report', 'kov3/round x'); mail('desktop3', 'done', 'kov3/round x', t0 + 5 * min)
+    expect(await look(t0 + 11 * min)).toHaveLength(2)
+    expect(await look(t0 + 30 * min)).toEqual([])
+    expect(rings).toHaveLength(1)
+  })
+  it('ntfy refuses or is down: tried again at the next check; the older net does not ring for the same mail', async () => {
+    const id = mail('desktop3', 'report', 'kov3/daemon')
+    hold({ id, packet: `${id}.md`, from: 'kov3', to: 'desktop3', intent: 'report', line: 'l', at: new Date(t0).toISOString(), pushKey: 'k' }, root)
+    await expect(look(t0 + 11 * min, async () => ({ sent: false, dryRun: false, status: 429 }))).rejects.toThrow(/429/)
+    await expect(look(t0 + 12 * min, async () => { throw new TypeError('fetch failed') })).rejects.toThrow()
+    expect(await look(t0 + 13 * min)).toHaveLength(1)
+    expect(heldNotices(root)[0]!.pushed?.by).toBe('fault')
+  })
+})
+
+describe('the net does not trust what it reads', () => {
+  it('a mail, a state file or an ask file that cannot be read rings, once each', async () => {
+    writeFileSync(file('desktop3', 'unread', 'garbled0-x'), '\u0000\u0000'); utimesSync(file('desktop3', 'unread', 'garbled0-x'), t0 / 1000, t0 / 1000)
+    mkdirSync(file('desktop4', 'unread', 'folder00-x')); utimesSync(file('desktop4', 'unread', 'folder00-x'), t0 / 1000, t0 / 1000)
+    for (const f of ['kov3.asks.json', 'kov2.json']) { writeFileSync(join(root, f), '{"state": "wor'); utimesSync(join(root, f), t0 / 1000, t0 / 1000) }
+    const got = await look(t0 + 11 * min)
+    expect(got).toHaveLength(4)
+    expect(rings[0]!.message).toMatch(/kov3\.asks\.json cannot be read/)
+    expect(rings[0]!.message).toMatch(/unreadable mail garbled/)
+    expect(await look(t0 + 12 * min)).toEqual([])
+  })
+  it('a box that is no folder rings; its own broken memory makes it ring again, never fall silent', async () => {
+    mkdirSync(join(mailRoot, 'desktop3'), { recursive: true }); writeFileSync(join(mailRoot, 'desktop3', 'unread'), 'x')
+    mail('desktop2', 'report', 'kov2/round x')
+    expect((await look(t0 + 11 * min)).map((s) => s.leg).sort()).toEqual(['mail', 'unreadable'])
+    writeFileSync(join(root, 'stall.json'), '{"since"')
+    expect(await look(t0 + 12 * min)).toHaveLength(2)
+    expect(JSON.parse(readFileSync(join(root, 'stall.json'), 'utf8')).rung).toHaveLength(2)
+  })
+})

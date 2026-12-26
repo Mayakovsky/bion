@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { stateDir } from '../core/agentState.js'
+import { POLICY, mayWait } from '../comms/policy.js'
 import { parse } from '../comms/protocol.js'
 import { listBox } from '../mailbox/mailbox.js'
 import type { NotifyFn } from './ntfy.js'
@@ -38,8 +39,8 @@ export interface Held {
   pushed?: { at: string; status?: number; by: 'outbox' | 'fault' }
   /** When the comms fault was first logged. */
   faultAt?: string
-  /** Typing keeps failing although the screen is open. `said`: the phone was told. */
-  blocked?: { since: string; draft: boolean; said?: boolean }
+  /** Typing keeps failing although the screen is open. `chat`: what the conversation pin said. `said`: the phone was told. */
+  blocked?: { since: string; draft: boolean; chat?: string; said?: boolean }
 }
 
 const dir = (root?: string): string => join(stateDir(root), 'held-notices')
@@ -74,11 +75,8 @@ function record(packet: string, root?: string): void {
   appendFileSync(recordFile(root), `${packet}\n`, 'utf8')
 }
 
-/** Content intents: a Desk is told of each such mail (Desk 11 Dec rule A; `done` added 12 Dec). */
-export const NOTIFY_INTENTS = new Set(['report', 'answer', 'question', 'blocked', 'need', 'ready', 'done'])
-
-/** Unread content packets that nobody ever owed a notice for, made into held notices. A read packet has reached its Desk. Left out by
- *  rule: the daemon's own packets (`sent-by` .../daemon; a phone answer is .../phone, and counts) and mail between Desks (no `sent-by`; every implementer's mail has one). */
+/** Unread packets that the Desk chat should have been told of (comms/policy.ts) and that nobody ever owed a notice for, made into held
+ *  notices, whoever sent them. A read packet has reached its Desk. */
 export function adoptUnnoticed(desks: readonly string[], opts: { root?: string; mailRoot?: string; now?: number } = {}): Held[] {
   const { root, mailRoot, now = Date.now() } = opts
   if (!existsSync(recordFile(root))) { // first run: older mail had other rules
@@ -99,10 +97,10 @@ export function adoptUnnoticed(desks: readonly string[], opts: { root?: string; 
       let m: { intent: string; note?: string; fields: Record<string, string> }
       try { m = parse(readFileSync(path, 'utf8')) } catch (err) {
         if (!existsSync(path)) continue // its Desk read it just now
-        m = { intent: 'blocked', note: `a packet that cannot be read (${(err as Error).name})`, fields: { 'sent-by': 'unknown' } }
+        m = { intent: 'blocked', note: `a packet that cannot be read (${(err as Error).name})`, fields: {} }
       }
-      const by = m.fields['sent-by']
-      if (!NOTIFY_INTENTS.has(m.intent) || !by || by.endsWith('/daemon')) continue
+      const by = m.fields['sent-by'] ?? 'a sender that gives no name'
+      if (!(POLICY[m.intent]?.chat ?? mayWait(m.intent))) continue
       const id = basename(packet, '.md')
       const h: Held = { id, packet, from: by.split('/')[0]!, to, intent: m.intent, at: new Date(at).toISOString(), pushKey: `notify:packet-unnoticed:${id}`,
         line: `[${by}] packet ${id.slice(0, 8)} (${m.intent}): ${(m.note ?? m.intent).replace(/[\r\n"]+/g, ' ').trim()}` }
@@ -184,7 +182,8 @@ export async function redeliver(type: TypeLine, root?: string, now = Date.now())
   }
   // HELD is a lock, a sign-in or sleep: it ends by itself. Anything else can last until somebody does something (faultBlocked).
   const waits = r.output.includes('LIVE-NOTIFY HELD'), draft = r.output.includes('prompt box has text')
-  for (const h of due) patchHeld(h.id, { busyUntil: undefined, blocked: waits ? undefined : { since: h.blocked?.since ?? new Date(now).toISOString(), draft, said: h.blocked?.said } }, root)
+  const chat = /LIVE-NOTIFY WRONG CHAT: (.*?), Desktop was NOT told/.exec(r.output)?.[1]
+  for (const h of due) patchHeld(h.id, { busyUntil: undefined, blocked: waits ? undefined : { since: h.blocked?.since ?? new Date(now).toISOString(), draft, chat, said: h.blocked?.said } }, root)
   if (why !== lastWhy) noticeLog(`${due.length} held notice(s) still waiting, retried every tick: ${why}`, root) // said once per reason
   lastWhy = why
   return 0
@@ -217,7 +216,8 @@ export async function faultBlocked(send: NotifyFn, root?: string, now = Date.now
   const held = heldNotices(root).filter((h) => h.blocked)
   const late = held.filter((h) => now - Date.parse(h.blocked!.since) > FAULT_AFTER_MS)
   if (!late.length || held.some((h) => h.blocked!.said)) return []
-  const why = late.some((h) => h.blocked!.draft) ? 'The chat box in the Claude app holds unsent text. Send it or clear it, and they are typed within a minute. Left unchanged for 30 minutes, it is sent along with them, marked as your unsent draft.' : 'The Claude app cannot be typed into: is it open, on a conversation?'
+  const chat = late.find((h) => h.blocked!.chat)?.blocked!.chat
+  const why = chat ? `The Claude app shows another chat: ${chat}. Open it, or if it was renamed, put its new title in .bion/state/chat-title.txt.` : late.some((h) => h.blocked!.draft) ? 'The chat box in the Claude app holds unsent text. Send it or clear it, and they are typed within a minute. Left unchanged for 30 minutes, it is sent along with them, marked as your unsent draft.' : 'The Claude app cannot be typed into: is it open, on a conversation?'
   const r = await send({ title: 'Bion COMMS FAULT', message: `${held.length} chat line(s) to the Desk cannot be typed. ${why} The mail itself is in the box.`, priority: 4, tags: ['bion', 'warning'] })
   if (!r.sent) {
     if (r.dryRun) return []

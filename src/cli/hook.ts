@@ -25,7 +25,7 @@ type HookEvent = (typeof EVENTS)[number]
 async function status(agent: string, note: string, session?: string, extra: Record<string, string> = {}): Promise<boolean> {
   // `at` makes each packet unique: Bion drops a packet identical to an earlier one, and "session ended: other" repeats word for word
   const args = { from: agent, to: deskFor(agent), intent: 'status', refs: [], fields: { ...statusFields(agent), ...extra, 'sent-by': tag(agent, callerFromEnv(process.env, session)), at: new Date().toISOString() }, note: shortNote(note) || 'status' }
-  const r = await sendMail(args) // hook packets never live-notify (Desk 11 Dec spec, rule A)
+  const r = await sendMail(args) // `status` is silent (comms/policy.ts)
   return !!r.message?.id
 }
 

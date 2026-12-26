@@ -122,8 +122,15 @@ A content mail to a Desk is owed a typed line until it is typed (`src/notify/del
 screensaver is ended and the line typed at once; behind a real lock, a sign-in screen or in sleep nothing can be typed, so the daemon tries again every tick. Neither leg through after 10 minutes: the heartbeat checker pushes COMMS FAULT.
 A line that was pushed but cannot be typed for 10 minutes with the screen open (unsent text in the chat box is never overwritten) rings the phone once too.
 Text that has not changed for 30 minutes while lines wait is an abandoned draft: it is sent at the head of the message, marked `your unsent draft:`, and the lines follow (`scripts/draft-rule.ps1`).
-The daemon's own packets (wakes, restarts, expired asks) are silent. Forces's answer on the phone is not one of them: its mail is owed a typed line like any report, and the next tick types it.
-The checker also looks at the Desk boxes themselves: a content packet unread for 10 minutes that no sender announced is held and faulted the same way, whatever the cause.
+What a message sets off is decided in one table, by its intent and never by its sender (`src/comms/policy.ts`): typed into the Desk chat, waiting for the Desk, or silent.
+An intent that is not in the table is refused with an error. The daemon's mail follows the same table: a phone answer is a `report`, a restart note is a `status`.
+Under all of it lies the stall net (`src/notify/stall.ts`), run by the heartbeat checker every minute without daemon or database: mail that waits on a Desk, or an agent whose last word was
+to its Desk, and no mail or poll from that Desk for 10 minutes, rings the phone with who waits on whom, once for each mail. Files it cannot read ring too. Its memory: `.bion/state/stall.json`.
+The checker also owes the chat a line for every unread packet of that kind that no sender announced within 10 minutes.
+Every packet goes through one door, `enqueuePacket` in `src/core/routing.ts`, which asks the table; `test/policy.test.ts` fails when another module writes mail.
+Lines are typed into one conversation only, the one whose title is in `.bion/state/chat-title.txt` (`scripts/chat-pin.ps1`). With another chat open the line is held, and after 10 minutes the phone names the title it expects: after renaming the chat, put the new title in that file.
+The daemon watches the checker as the checker watches the daemon: no finished run for 5 minutes rings once (`src/notify/machine.ts`, stamp `.bion/state/checker-ran.txt`). Under 500 MB free on the state disk the checker rings once.
+Comms is a closed project (Desk directive R25): new machinery needs a design round, and a change of any agent's role needs a one-page check of the policy table and the standing rules. Bug fixes are maintenance.
 The daemon also keeps a copy of what the phone sees (`src/notify/mirror.ts`): `.bion/ntfy/<label>/<YYYY-MM-DD>.jsonl`, one message a line, days in UTC.
 The folder has the topic's label, never its name. Another topic is one line in `.env.local` (`BION_NTFY_TOPIC_<NAME>=https://<server>/<topic>`),
 picked up within a minute. No live stream for 10 minutes with the network up: the checker pushes COMMS FAULT. To rebuild from the logs: `tsx src/daemon/ntfyMirror.ts --history <day>`.

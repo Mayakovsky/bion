@@ -12,7 +12,7 @@ import { notifyForces, type NotifyInput, type NotifyOptions, type NotifyResult }
 import { logPush, pushForces } from '../notify/push.js'
 import { repoPath } from '../paths.js'
 import { restartOnTap } from './restart.js'
-import { defaultSend, FULL_WAKE_AGENTS, sendPhoneAnswer } from './wake.js'
+import { defaultSend, FULL_WAKE_AGENTS } from './wake.js'
 
 // Approval by a tap on Forces's phone (Desk directive R19, 26 Dec 2026).
 //
@@ -53,8 +53,6 @@ export interface ApprovalOptions {
   /** Every other push. */
   push?: Push
   mail?: typeof defaultSend
-  /** The mail about a tap, which the Desk chat is told of; every other mail here is silent. */
-  answer?: typeof sendPhoneAnswer
   record?: typeof recordEvent
   /** Runs an approved gh command and returns its output; tests replace it. */
   gh?: (args: string[], cwd: string) => Promise<string>
@@ -203,7 +201,7 @@ export async function runApprovals(o: ApprovalOptions): Promise<void> {
   const { root, signal } = o, offers = new Offers()
   const agents = o.agents ?? Object.keys(FULL_WAKE_AGENTS)
   const vars = o.vars ?? (() => parseEnv(readFileSync(repoPath('.env.local'))))
-  const notify = o.notify ?? notifyForces, push: Push = o.push ?? pushForces, mail = o.mail ?? defaultSend, answer = o.answer ?? sendPhoneAnswer, record = o.record ?? recordEvent
+  const notify = o.notify ?? notifyForces, push: Push = o.push ?? pushForces, mail = o.mail ?? defaultSend, record = o.record ?? recordEvent
   const gh = o.gh ?? runGh, startedAt = o.startedAt ?? new Date(Date.now() - process.uptime() * 1000).toISOString()
   const retryAt = new Map<string, number>()
   const stream: { stop?: AbortController } = {}
@@ -222,7 +220,7 @@ export async function runApprovals(o: ApprovalOptions): Promise<void> {
   const about = (offer: Offer, outcome: string, result: string): Record<string, string> => ({ request: `${offer.ask.id}: ${offer.ask.action}`, outcome, result, 'asked-by': offer.ask.from })
   /** What a tap came to. The mail first: its notice must be there when the push is marked as sent. */
   const answered = async (m: NtfyMessage, offer: Offer, outcome: string, result: string, title: string, message: string, priority?: number): Promise<void> => {
-    await answer(offer.agent, `Phone answer to ${offer.ask.id}: ${outcome}. See result.`, about(offer, outcome, result), `approval:done:${m.id}`).catch(problem('mail'))
+    await mail(offer.agent, 'report', `Phone answer to ${offer.ask.id}: ${outcome}. See result.`, about(offer, outcome, result), `approval:done:${m.id}`).catch(problem('mail'))
     await tell(title, message, `done:${m.id}`, priority)
   }
 

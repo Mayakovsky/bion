@@ -2,7 +2,9 @@ import { describe, it, expect } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { KovAdapter, stagePacket, publishStaged, listBox, send } from '../src/index.js'
+import { send } from '../src/core/send.js'
+import { publishStaged, stagePacket } from '../src/mailbox/mailbox.js'
+import { KovAdapter, listBox } from '../src/index.js'
 
 // Regression: a packet must never be observable in unread/ before its authoritative row is
 // committed. Pre-fix, dispatch() published to unread/ before send() committed, so a poll in that
@@ -15,7 +17,7 @@ describe('dispatch ordering race', () => {
   it('a packet becomes visible in unread/ only after its row exists; in-window poll quarantines nothing', async () => {
     const root = freshRoot()
     const kov = new KovAdapter({ mailRoot: root })
-    const body = `race ${randomUUID()}`
+    const body = `@intent status\n@field n=race-${randomUUID()}`
 
     // Stage the payload — written to disk but NOT visible in unread/.
     const staged = stagePacket('kov', body, { root })
@@ -42,7 +44,7 @@ describe('dispatch ordering race', () => {
     const root = freshRoot()
     const kov = new KovAdapter({ mailRoot: root })
     const N = 20
-    const bodies = Array.from({ length: N }, (_, i) => `c-${i}-${randomUUID()}`)
+    const bodies = Array.from({ length: N }, (_, i) => `@intent status\n@field n=c-${i}-${randomUUID()}`)
 
     // Fire all dispatches concurrently; interleave serial polls while they run.
     const dispatches = bodies.map((body) =>

@@ -1,6 +1,5 @@
 // Bion — coordination primitives + state helpers.
 export { record } from './core/record.js'
-export { send } from './core/send.js'
 export { recordEvent } from './core/events.js'
 export { queryState } from './core/queryState.js'
 export { handoff } from './core/handoff.js'
@@ -15,8 +14,7 @@ export type { OutboxKind, OutboxRow, PublishPayload, DrainDeps, DrainResult } fr
 export { stageCompletion } from './loop/monitor.js'
 export { assertAcyclic, findCycle, CycleError } from './core/dag.js'
 export { sha256, dedupKey, newId } from './core/ids.js'
-export { writePacket, stagePacket, publishStaged, discardStaged, publishBodyToPath, readPacket, listBox, movePacket, mailboxRoot } from './mailbox/mailbox.js'
-export type { StagedPacket, WrittenPacket } from './mailbox/mailbox.js'
+export { readPacket, listBox, movePacket, mailboxRoot } from './mailbox/mailbox.js'
 export { BaseAdapter } from './adapters/baseAdapter.js'
 export { DesktopAdapter } from './adapters/desktop.js'
 export { KovAdapter } from './adapters/kov.js'

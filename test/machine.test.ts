@@ -1,0 +1,98 @@
+import { beforeEach, describe, expect, it } from 'vitest'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { faultBlocked, heldNotices, hold, redeliver } from '../src/notify/delivery.js'
+import { checkerRan, guardDisk, stampChecker, watchChecker, type CheckerWatch } from '../src/notify/machine.js'
+import type { NotifyInput } from '../src/notify/ntfy.js'
+import { repoPath } from '../src/paths.js'
+
+const min = 60_000, t0 = Date.parse('2026-12-27T08:00:00Z')
+let root = '', rings: string[] = []
+const send = async (i: NotifyInput) => { rings.push(i.title); return { sent: true, dryRun: false, status: 200 } }
+const refuse = async () => ({ sent: false, dryRun: false, status: 429 })
+beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'bion-machine-')); rings = [] })
+
+describe('the daemon watches the checker', () => {
+  /** Looks every 45 s, as the daemon ticks, from minute `a` to minute `b`. */
+  const watch = async (w: CheckerWatch, a: number, b: number, running = false): Promise<void> => {
+    for (let t = t0 + a * min; t <= t0 + b * min; t += 45_000) { if (running) stampChecker(root, t); await watchChecker(w, send, { root, now: t }) }
+  }
+  it('stopped: one ring after 5 minutes and two looks; back: one line, then ready to ring again', async () => {
+    const w: CheckerWatch = {}
+    await watch(w, 0, 10, true)
+    await watch(w, 10.75, 14)
+    expect(rings).toEqual([])
+    await watch(w, 14.75, 60)
+    expect(rings).toEqual(['Bion checker DOWN'])
+    await watch({}, 60.75, 80) // a new daemon does not ring again for the same outage
+    expect(rings).toHaveLength(1)
+    await watch({}, 80.75, 82, true)
+    expect(rings).toEqual(['Bion checker DOWN', 'Bion checker runs again'])
+    await watch(w, 82.75, 92)
+    expect(rings).toHaveLength(3)
+  })
+  it('after a night, or a sleep, the checker gets its 5 minutes first', async () => {
+    stampChecker(root, t0 - 600 * min)
+    const w: CheckerWatch = {}
+    await watch(w, 0, 4)
+    await watch(w, 200, 204)
+    expect(rings).toEqual([])
+    await watch(w, 204.75, 208)
+    expect(rings).toHaveLength(1)
+  })
+  it('no stamp, a broken one or one from the future is no proof; a refused push is tried again', async () => {
+    writeFileSync(join(root, 'checker-ran.txt'), 'garbage')
+    expect(checkerRan(root)).toBe(0)
+    stampChecker(root, t0 + 600 * min)
+    const w: CheckerWatch = {}
+    await watch(w, 0, 5)
+    await watchChecker(w, refuse, { root, now: t0 + 5.75 * min })
+    await expect(watchChecker(w, refuse, { root, now: t0 + 6.5 * min })).rejects.toThrow(/429/)
+    expect(await watchChecker(w, send, { root, now: t0 + 7.25 * min })).toBe('rang')
+  })
+})
+
+describe('the disk guard', () => {
+  const look = (mb: number, how = send as Parameters<typeof guardDisk>[0]) => guardDisk(how, { root, now: t0, free: mb * 1024 * 1024 })
+  it('rings once under 500 MB, and again only after there was clearly room', async () => {
+    expect([await look(501), await look(499), await look(100), await look(600), await look(499)]).toEqual([false, true, false, false, false])
+    expect([await look(800), await look(499)]).toEqual([false, true])
+    expect(rings).toHaveLength(2)
+  })
+  it('a refused push is tried again; the real disk can be read', async () => {
+    await expect(look(10, refuse)).rejects.toThrow(/429/)
+    expect(await look(10)).toBe(true)
+    await expect(guardDisk(send, { root })).resolves.toBeTypeOf('boolean')
+  })
+})
+
+describe('the conversation pin', () => {
+  it('another chat holds the line and rings after 10 minutes with the title it expects', async () => {
+    process.env.BION_STATE_DIR = root
+    try {
+      const pushed: NotifyInput[] = [], keep = async (i: NotifyInput) => { pushed.push(i); return { sent: true, dryRun: false, status: 200 } }
+      hold({ id: 'a1', from: 'kov3', to: 'desktop3', intent: 'report', line: '[kov3] private words', at: new Date(t0).toISOString(), pushKey: 'k', pushed: { at: new Date(t0).toISOString(), by: 'outbox' } })
+      const wrong = async () => ({ ok: false, output: 'LIVE-NOTIFY WRONG CHAT: expected the conversation <<Our desk, 2>>, Desktop was NOT told: [kov3] private words' })
+      await redeliver(wrong, undefined, t0); await redeliver(wrong, undefined, t0 + 9 * min)
+      expect(await faultBlocked(keep, undefined, t0 + 9 * min)).toEqual([])
+      expect(await faultBlocked(keep, undefined, t0 + 11 * min)).toHaveLength(1)
+      expect(pushed[0]!.message).toContain('expected the conversation <<Our desk, 2>>')
+      expect(pushed[0]!.message).not.toContain('private')
+      expect(heldNotices()).toHaveLength(1)
+    } finally { delete process.env.BION_STATE_DIR }
+  })
+  it.runIf(process.platform === 'win32')('takes the configured title only, whichever dash the app writes; none configured is a refusal', () => {
+    const pin = join(root, 'chat-title.txt'), d = '$([char]0x2014)'
+    writeFileSync(pin, 'Our desk - 2\r\n', 'utf8')
+    const ask = (file: string, title: string): string => `[string](Test-ChatPin '${file}' "${title}")`
+    const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `. '${repoPath('scripts', 'chat-pin.ps1')}'; ` +
+      [ask(pin, 'Our desk - 2 - Claude'), ask(pin, `Our desk - 2 ${d} Claude`), ask(pin, 'Our desk - Claude'), ask(pin, 'Claude'), ask('', 'Our desk - 2 - Claude'), ask(join(root, 'none.txt'), 'x - Claude')].map((c) => `'[' + ${c} + ']'`).join('; ')], { encoding: 'utf8' })
+    expect(r.stderr).toBe('')
+    const out = r.stdout.trim().split(/\r?\n/)
+    expect(out.slice(0, 2)).toEqual(['[]', '[]'])
+    expect(out.slice(2, 4)).toEqual(Array(2).fill('[expected the conversation <<Our desk - 2>>]'))
+    expect(out.slice(4)).toEqual(Array(2).fill(expect.stringContaining('no conversation is configured')))
+  })
+})

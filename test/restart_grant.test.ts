@@ -46,7 +46,7 @@ describe('the restart', () => {
     expect(await restartTick(deps({ now: T0 + 60_000 }))).toBe(true)
     expect([launched, sent.length]).toEqual([1, 0])
     expect(await restartTick(deps({ startedAt: new Date(T0 + 30_000).toISOString(), now: T0 + 60_000 }))).toBe(false)
-    expect(sent).toMatchObject([{ agent: 'kov3', intent: 'report', result: 'restarted', grant: id }])
+    expect(sent).toMatchObject([{ agent: 'kov3', intent: 'status', result: 'restarted', grant: id }])
     expect(readRestart(root)).toBeNull()
     await expect(requestRestart('kov3', id, 'x', pool(), root)).rejects.toThrow('already used')
   })

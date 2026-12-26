@@ -8,7 +8,7 @@ import { repoPath } from '../src/paths.js'
 import { DROP_AFTER_MS, FAULT_AFTER_MS, adoptUnnoticed, delivered, faultBlocked, faultUndelivered, heldNotices, hold, redeliver, type Held } from '../src/notify/delivery.js'
 import { PushRefused } from '../src/notify/push.js'
 import { tick } from '../src/daemon/daemon.js'
-import { defaultSend, sendPhoneAnswer } from '../src/daemon/wake.js'
+import { defaultSend } from '../src/daemon/wake.js'
 import { markPushed } from '../src/notify/delivery.js'
 import { drainOutbox, enqueueOutbox, query, withTransaction, type NotifyInput } from '../src/index.js'
 
@@ -150,34 +150,36 @@ describe('the backstop starts from the mailbox, whatever the cause', () => {
     expect(scan(late + 120_000)).toEqual([]) // delivered: never again
   })
 
-  it('no fault for mail that was announced, read, older than the backstop, from the daemon, between Desks, or a status', () => {
+  it('no fault for mail that was announced, read, older than the backstop, or a status, from anyone', () => {
     packet('report', 'kov3/round old', t0 - 60_000)
     scan(t0)
     const told = packet('report', 'kov3/round abc'), read = packet('done', 'kov3/round abc')
     hold(notice({ packet: told })); delivered(heldNotices()[0]!.id)
     mkdirSync(join(root, 'mail', 'desktop3', 'read')); renameSync(join(box(), read), join(root, 'mail', 'desktop3', 'read', read))
-    packet('blocked', 'kov3/daemon'); packet('question', null); packet('status', 'kov3/round abc')
+    packet('status', 'kov3/round abc'); packet('status', 'kov3/daemon'); packet('status', null)
     expect(scan(late)).toEqual([])
+    const loud = [packet('blocked', 'kov3/daemon'), packet('question', null), packet('no-such-intent', 'kov3/daemon')]
+    expect(scan(late).map((h) => h.packet).sort()).toEqual(loud.sort())
   })
 
-  it('a phone answer is typed to the Desk like a report, and its own push is the second leg; the daemon\'s packets stay silent', async () => {
+  it('the daemon\'s mail is judged by what it says: a phone answer is typed like any report, its own push is the second leg; a restart note stays silent', async () => {
     process.env.BION_MAIL_ROOT = join(root, 'mail')
     try {
-      await defaultSend('kov3', 'report', 'Daemon restarted.', { result: 'x' })
-      await defaultSend('kov3', 'blocked', 'ask-1 cannot go to the phone.', { result: 'x' })
+      await defaultSend('kov3', 'status', 'Daemon restarted.', { result: 'x' })
+      await expect(defaultSend('kov3', 'daemon-news', 'x', { result: 'x' })).rejects.toThrow(/REFUSED.*"daemon-news"/)
       expect(heldNotices()).toEqual([])
       scan(t0)
-      await sendPhoneAnswer('kov3', 'Phone answer to ask-1: done. See result.', { outcome: 'done' }, 'approval:done:m1')
+      await defaultSend('kov3', 'report', 'Phone answer to ask-1: done. See result.', { outcome: 'done' }, 'approval:done:m1')
       expect(heldNotices()).toHaveLength(1)
       markPushed('approval:done:m1', 200)
       await redeliver(locked) // behind a lock it waits, and rings no fault
       expect(await faultUndelivered(send, undefined, Date.now() + 2 * FAULT_AFTER_MS)).toEqual([])
       const typed: string[] = []
       expect(await redeliver(async (t) => { typed.push(t); return { ok: true, output: 'sent' } })).toBe(1)
-      expect(typed[0]).toMatch(/^\[kov3\/phone\] mail \w{8} \(report\): Phone answer to ask-1: done/)
+      expect(typed[0]).toMatch(/^\[kov3\/daemon\] mail \w{8} \(report\): Phone answer to ask-1: done/)
       expect(heldNotices()).toEqual([])
-      expect(scan(Date.now() + 2 * FAULT_AFTER_MS)).toEqual([]) // three unread packets: two silent by rule, one told
-      const f = packet('report', 'kov3/phone') // the daemon died between mail and notice
+      expect(scan(Date.now() + 2 * FAULT_AFTER_MS)).toEqual([]) // one silent, one told
+      const f = packet('report', 'kov3/daemon') // the daemon died between mail and notice
       expect(scan(late).map((h) => h.packet)).toEqual([f])
     } finally { delete process.env.BION_MAIL_ROOT }
   })

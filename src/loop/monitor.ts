@@ -1,11 +1,8 @@
-import { randomUUID } from 'node:crypto'
-import { join } from 'node:path'
 import { withTransaction } from '../db/pool.js'
 import { recordEvent } from '../core/events.js'
 import { getTask, setTaskStatus } from '../core/tasks.js'
-import { send } from '../core/send.js'
+import { enqueuePacket } from '../core/routing.js'
 import { enqueueOutbox, drainOutbox } from '../db/outbox.js'
-import { mailboxRoot } from '../mailbox/mailbox.js'
 import { pointer, serialize } from '../comms/protocol.js'
 import { recordDesktopCostSafely } from '../cost/desktopCollector.js'
 import type { NotifyFn, NotifyResult } from '../notify/ntfy.js'
@@ -88,18 +85,8 @@ export async function stageCompletion(
     )
 
     // outward intent 2: route a review packet to Desktop (row + publish intent)
-    const finalPath = join(mailboxRoot(opts.mailRoot), 'desktop', 'unread', `${randomUUID()}.md`)
     const body = reviewPacket(task)
-    const { message, deduped: rDup } = await send(
-      { sender: 'bion', recipient: 'desktop', thread: task.id, type: 'review-request', summary: `review ${task.id}`, body, bodyPath: finalPath, origin: 'bion' },
-      client,
-    )
-    if (!rDup) {
-      await enqueueOutbox(
-        { kind: 'publish', dedupKey: `publish:${message.id}`, payload: { messageId: message.id, finalPath, body } },
-        client,
-      )
-    }
+    const { message, finalPath } = await enqueuePacket(client, { sender: 'bion', recipient: 'desktop', thread: task.id, type: 'review-request', summary: `review ${task.id}`, body, origin: 'bion', mailRoot: opts.mailRoot })
     return { duplicate: false, task, reviewPath: finalPath, reviewMessageId: message.id, reviewBody: body }
   })
 
