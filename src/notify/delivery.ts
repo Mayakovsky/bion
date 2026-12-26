@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { stateDir } from '../core/agentState.js'
+import { POLICY, mayWait } from '../comms/policy.js'
 import { parse } from '../comms/protocol.js'
 import { listBox } from '../mailbox/mailbox.js'
 import type { NotifyFn } from './ntfy.js'
@@ -74,11 +75,8 @@ function record(packet: string, root?: string): void {
   appendFileSync(recordFile(root), `${packet}\n`, 'utf8')
 }
 
-/** Content intents: a Desk is told of each such mail (Desk 11 Dec rule A; `done` added 12 Dec). */
-export const NOTIFY_INTENTS = new Set(['report', 'answer', 'question', 'blocked', 'need', 'ready', 'done'])
-
-/** Unread content packets that nobody ever owed a notice for, made into held notices. A read packet has reached its Desk. Left out by
- *  rule: the daemon's own packets (`sent-by` .../daemon; a phone answer is .../phone, and counts) and mail between Desks (no `sent-by`; every implementer's mail has one). */
+/** Unread packets that the Desk chat should have been told of (comms/policy.ts) and that nobody ever owed a notice for, made into held
+ *  notices, whoever sent them. A read packet has reached its Desk. */
 export function adoptUnnoticed(desks: readonly string[], opts: { root?: string; mailRoot?: string; now?: number } = {}): Held[] {
   const { root, mailRoot, now = Date.now() } = opts
   if (!existsSync(recordFile(root))) { // first run: older mail had other rules
@@ -99,10 +97,10 @@ export function adoptUnnoticed(desks: readonly string[], opts: { root?: string; 
       let m: { intent: string; note?: string; fields: Record<string, string> }
       try { m = parse(readFileSync(path, 'utf8')) } catch (err) {
         if (!existsSync(path)) continue // its Desk read it just now
-        m = { intent: 'blocked', note: `a packet that cannot be read (${(err as Error).name})`, fields: { 'sent-by': 'unknown' } }
+        m = { intent: 'blocked', note: `a packet that cannot be read (${(err as Error).name})`, fields: {} }
       }
-      const by = m.fields['sent-by']
-      if (!NOTIFY_INTENTS.has(m.intent) || !by || by.endsWith('/daemon')) continue
+      const by = m.fields['sent-by'] ?? 'a sender that gives no name'
+      if (!(POLICY[m.intent]?.chat ?? mayWait(m.intent))) continue
       const id = basename(packet, '.md')
       const h: Held = { id, packet, from: by.split('/')[0]!, to, intent: m.intent, at: new Date(at).toISOString(), pushKey: `notify:packet-unnoticed:${id}`,
         line: `[${by}] packet ${id.slice(0, 8)} (${m.intent}): ${(m.note ?? m.intent).replace(/[\r\n"]+/g, ' ').trim()}` }

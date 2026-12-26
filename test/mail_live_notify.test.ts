@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { liveNotifyLine, runLiveNotify, type SendArgs } from '../src/cli/mail.js'
+import { POLICY, policyFor } from '../src/comms/policy.js'
 
 const base: SendArgs = { from: 'kov', to: 'desktop', intent: 'report', refs: [], fields: {}, note: 'all done' }
 
@@ -11,17 +12,20 @@ describe('live-notify: content mails only (Desk 11 Dec spec)', () => {
       }
     }
   })
-  it('never for ack, status, or any other intent (hook and daemon packets are status)', () => {
-    for (const intent of ['ack', 'status', 'go', 'directive', 'sleep', 'working', 'waiting']) {
+  it('never for plumbing, whoever sends it', () => {
+    for (const intent of ['ack', 'status', 'next', 'note', 'sleep', 'wake']) {
       expect(liveNotifyLine({ ...base, intent }, 'x')).toBeNull()
       expect(liveNotifyLine({ ...base, from: 'kov3', to: 'desktop3', intent }, 'x')).toBeNull()
     }
   })
-  it('mail to Kov, or from Desktop, needs no live-notify', () => {
+  it('an intent the table does not have is refused, and says which there are', () => {
+    for (const intent of ['working', '', 'toString', 'constructor']) expect(() => liveNotifyLine({ ...base, intent }, 'x')).toThrow(/REFUSED, nothing was sent.*report/)
+    for (const [intent, p] of Object.entries(POLICY)) { expect(policyFor(intent)).toBe(p); expect(p.does).toBeTruthy(); if (p.waits) expect(p.chat).toBe(true) }
+  })
+  it('mail to Kov needs no live-notify; mail from one Desk to another does', () => {
     expect(liveNotifyLine({ ...base, to: 'kov' }, 'x')).toBeNull()
-    expect(liveNotifyLine({ ...base, from: 'desktop', to: 'desktop2' }, 'x')).toBeNull()
+    expect(liveNotifyLine({ ...base, from: 'desktop', to: 'desktop2' }, 'x')).toMatch(/^\[desktop\]/)
     expect(liveNotifyLine({ ...base, to: 'kov3' }, 'x')).toBeNull()
-    expect(liveNotifyLine({ ...base, from: 'desktop3', to: 'desktop' }, 'x')).toBeNull()
   })
   it('no note falls back to the intent; quotes and newlines are flattened', () => {
     expect(liveNotifyLine({ ...base, note: undefined }, 'id')).toBe('[kov] mail id (report): report')

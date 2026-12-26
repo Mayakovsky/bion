@@ -10,6 +10,7 @@ import { notifyForces, type NotifyFn, type NotifyInput } from '../notify/ntfy.js
 import { stateDir } from '../core/agentState.js'
 import { adoptUnnoticed, faultBlocked, faultUndelivered } from '../notify/delivery.js'
 import { faultUnanswerable } from '../notify/askFault.js'
+import { faultStalled } from '../notify/stall.js'
 import { checkMirror } from '../notify/mirror.js'
 import { liveWakeRun, pidAlive } from '../core/wakeRecord.js'
 
@@ -405,6 +406,8 @@ if (isMain) {
     })
     // a mail nobody was told about pages from here too: this check needs neither the daemon nor the database
     .finally(async () => { try { adoptUnnoticed(['desktop', 'desktop2', 'desktop3', 'desktop4']) } catch (err) { console.error('backstop scan failed:', (err as Error).message) } })
+    // the net under all the others, before them: what it rings for, they need not ring for again
+    .finally(() => faultStalled(notifyForces).then((s) => { if (s.length) console.log(`[check-heartbeat] stalled: ${s.map((x) => `${x.who} on ${x.desk ?? '-'} (${x.leg}, ${x.key.slice(0, 24)})`).join(', ')}`) }, (err) => { console.error('stall push failed:', (err as Error).name, (err as { code?: string }).code ?? '') }))
     .finally(() => faultUndelivered(notifyForces).then((lost) => { if (lost.length) console.log(`[check-heartbeat] comms fault: ${lost.length} notice(s) undelivered`) }, (err) => { console.error('comms fault push failed:', (err as Error).name) }))
     .finally(() => faultBlocked(notifyForces).then((held) => { if (held.length) console.log(`[check-heartbeat] comms fault: ${held.length} line(s) cannot be typed`) }, (err) => { console.error('blocked line push failed:', (err as Error).name) }))
     .finally(() => checkMirror({ send: notifyForces, daemonAlive: isDaemonAlive(heartbeatPath(), STALE_MAX_AGE_MS) }).then((dead) => { if (dead.length) console.log(`[check-heartbeat] comms fault: no live ntfy stream for ${dead.join(', ')}`) }, (err) => { console.error('ntfy mirror check failed:', (err as Error).name) }))

@@ -108,7 +108,7 @@ export async function restartTick(d: RestartDeps): Promise<boolean> {
     return false
   }
   if (r.launchedAt) {
-    if (d.startedAt > r.launchedAt) return end('report', r.grant.startsWith('phone:') ? "Daemon restarted on Forces's tap. See commit." : 'Daemon restarted on your grant. See commit.', { result: 'restarted', commit: commit(), pid: String(process.pid), started: d.startedAt })
+    if (d.startedAt > r.launchedAt) return end('status', r.grant.startsWith('phone:') ? "Daemon restarted on Forces's tap. See commit." : 'Daemon restarted on your grant. See commit.', { result: 'restarted', commit: commit(), pid: String(process.pid), started: d.startedAt })
     if (now - new Date(r.launchedAt).getTime() < 5 * 60_000) return true
     return end('blocked', 'The granted daemon restart did not happen; the old daemon still runs.', { result: 'not restarted', log: '.bion/daemon/restart.log' })
   }

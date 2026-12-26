@@ -17,7 +17,8 @@ import { deskFor } from '../core/hookPackets.js'
 import { patchWakeRecord, readWakeRecord } from '../core/wakeRecord.js'
 import { callerFromEnv, claimLane, tag, type Caller } from '../core/lane.js'
 import { pushForces } from '../notify/push.js'
-import { NOTIFY_INTENTS, delivered, hold, patchHeld } from '../notify/delivery.js'
+import { policyFor } from '../comms/policy.js'
+import { delivered, hold, patchHeld } from '../notify/delivery.js'
 
 // `bion mail send` / `bion mail poll` — CLI over the mailbox that already exists
 // (src/mailbox/mailbox.ts, src/adapters/*.ts). Same argv-parsing approach as `bion task`
@@ -122,12 +123,23 @@ function adapterFor(id: string, mailRoot?: string): AgentAdapter {
   throw new Error(`unknown agent id "${id}" — expected one of ${[...IMPLEMENTER_IDS, ...DESKTOP_IDS].join(', ')}`)
 }
 
+export interface SendOptions {
+  mailRoot?: string
+  /** Outbox key of a phone push with the same news. */
+  pushKey?: string
+  /** The sender types the notice itself in this time; without it the daemon's next tick does. */
+  typingMs?: number
+}
+/** `line`: what the Desk chat is owed, on record as a held notice. */
+export type SentMail = DispatchResult & { line?: string }
+
 /**
  * Build the envelope via pointer()/serialize(), validate() it (hard stop on failure — no dispatch,
  * so no file written and no DB row created), then dispatch on the RECIPIENT's adapter (dispatch()
  * throws if packet.recipient !== that adapter's id, so --to must resolve the right instance).
  */
-export async function sendMail(args: SendArgs, opts: { mailRoot?: string } = {}): Promise<DispatchResult> {
+export async function sendMail(args: SendArgs, opts: SendOptions = {}): Promise<SentMail> {
+  policyFor(args.intent) // unknown: refused before anything is written
   // `stop` is an order to the daemon (daemon/stop.ts), not reading matter: only an agent's own Desk gives it, and every one counts, so two alike are never taken for one
   if (args.intent === 'stop') {
     if (!(IMPLEMENTER_IDS as readonly string[]).includes(args.to)) throw new Error(`mail send: ${args.to} has no rounds to stop`)
@@ -140,7 +152,7 @@ export async function sendMail(args: SendArgs, opts: { mailRoot?: string } = {})
 
   const body = serialize(msg)
   const recipient = adapterFor(args.to, opts.mailRoot)
-  const result = await recipient.dispatch({
+  const result: SentMail = await recipient.dispatch({
     sender: args.from,
     recipient: args.to,
     body,
@@ -151,6 +163,15 @@ export async function sendMail(args: SendArgs, opts: { mailRoot?: string } = {})
     project: args.project,
   })
   if (result.deduped) return result
+
+  // Every mail the Desk chat is to be told of, whoever sends it and by whatever door, is owed its line from here on: on disk before
+  // anything is typed. "off" must not count as told, so then nothing goes on record and the backstop says so.
+  const id = result.message.id, line = liveNotifyLine(args, id)
+  if (line && process.env.BION_LIVE_NOTIFY !== 'off') {
+    result.line = line
+    const now = Date.now()
+    hold({ id, from: args.from, to: args.to, intent: args.intent, line, at: new Date(now).toISOString(), pushKey: opts.pushKey ?? undeliveredKey(id), packet: basename(result.path), ...(opts.typingMs ? { busyUntil: now + opts.typingMs } : {}) })
+  }
 
   // Comms hardening H1: a `sleep` packet from a Desktop identity lets the implementer stop (gate) and keeps the daemon from waking it;
   // any other packet to it ends the sleep.
@@ -286,17 +307,12 @@ export function liveNotifyTextDetached(line: string): void {
   }
 }
 
-/**
- * Desk 11 Dec notify spec (rule A): only content mails live-notify. 'done' added 12 Dec: completions went unseen. One notify per mail, carrying the mail's note.
- * Never for ack, status, hook or daemon packets, tests, or any "working"/"waiting" chatter.
- */
-export { NOTIFY_INTENTS } // defined next to the backstop that enforces it (notify/delivery.ts)
+const undeliveredKey = (id: string): string => `notify:mail-undelivered:${id}`
 
-/** The live-notify line for a send, or null when it must not notify. */
+/** The line the Desk chat gets for a mail, or null: by what the mail does (comms/policy.ts), never by who sends it. */
 export function liveNotifyLine(args: SendArgs, id: string): string | null {
   if (!(DESKTOP_IDS as readonly string[]).includes(args.to)) return null
-  if ((DESKTOP_IDS as readonly string[]).includes(args.from)) return null
-  if (!NOTIFY_INTENTS.has(args.intent)) return null
+  if (!policyFor(args.intent).chat) return null
   const what = (args.note ?? args.summary ?? args.intent).replace(/[\r\n"]+/g, ' ').trim()
   return `[${args.fields['sent-by'] ?? args.from}] mail ${id.slice(0, 8)} (${args.intent}): ${what}`
 }
@@ -327,34 +343,26 @@ export function requireLane(agent: string, doing: string, override?: string, me:
 
 /** A send as the CLI makes it: the packet, then its live-notify, then the phone when that failed. */
 export async function sendAndNotify(args: SendArgs): Promise<void> {
-  const result = await sendMail(args)
+  const result = await sendMail(args, { typingMs: 4 * 60_000 })
   console.log(`message id: ${result.message.id}`)
   console.log(`path: ${result.path}`)
   if (result.task) console.log(`task: ${result.task.id} (${result.task.status})`)
   for (const t of result.closed ?? []) console.log(`task ${t.id} -> ${t.status}`)
   if (result.warning) console.log(`WARNING: ${result.warning}`)
   if (result.deduped) console.log('(deduped: identical packet already existed)')
-  // Desk 11 Dec spec: every content mail (report, answer, question, blocked, need, ready, done) to a Desktop identity is
-  // followed at once by one live-notify (the only signal Desktop sees without polling). Part of the send; fails loudly.
-  if (!result.deduped) {
-    const id = result.message.id, line = liveNotifyLine(args, id)
-    if (line && process.env.BION_LIVE_NOTIFY === 'off') console.log('live-notify skipped (BION_LIVE_NOTIFY=off): nobody was told, the backstop will say so') // not put on record: "off" must not count as told
-    else if (line) {
-      // on disk before anything is typed: a sender that is cut off here still leaves the notice to the daemon
-      const pushKey = `notify:mail-undelivered:${id}`
-      hold({ id, from: args.from, to: args.to, intent: args.intent, line, at: new Date().toISOString(), pushKey, packet: basename(result.path), busyUntil: Date.now() + 4 * 60_000 })
-      const n = runLiveNotify(line)
-      console.log(n.output)
-      if (n.ok) delivered(id)
-      else {
-        patchHeld(id, { busyUntil: undefined })
-        console.error(`LIVE-NOTIFY FAILED for mail ${id}: the mail is in Desktop's box but Desktop was NOT told yet. The phone push is queued and the daemon types the line as soon as it can. Do not send again.`)
-        process.exitCode = 3
-        // the second leg: ids only, never the note (the push leaves this machine)
-        await pushForces(undeliveredPush(args, id), pushKey)
-      }
-    }
+  const id = result.message.id, line = result.line
+  if (!line) {
+    if (!result.deduped && process.env.BION_LIVE_NOTIFY === 'off' && liveNotifyLine(args, id)) console.log('live-notify skipped (BION_LIVE_NOTIFY=off): nobody was told, the backstop will say so')
+    return
   }
+  const n = runLiveNotify(line)
+  console.log(n.output)
+  if (n.ok) return delivered(id)
+  patchHeld(id, { busyUntil: undefined })
+  console.error(`LIVE-NOTIFY FAILED for mail ${id}: the mail is in Desktop's box but Desktop was NOT told yet. The phone push is queued and the daemon types the line as soon as it can. Do not send again.`)
+  process.exitCode = 3
+  // the second leg: ids only, never the note (the push leaves this machine)
+  await pushForces(undeliveredPush(args, id), undeliveredKey(id))
 }
 
 async function main(): Promise<void> {
