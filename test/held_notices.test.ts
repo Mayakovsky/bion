@@ -206,6 +206,26 @@ describe.runIf(process.platform === 'win32')('live-notify.ps1', () => {
     expect(Date.now() - t0).toBeLessThan(20_000)
   })
 
+  it('a draft is abandoned after 30 unchanged minutes, never sooner; any change starts the clock again; no word of it is kept on disk', () => {
+    const q = (s: string) => `'${s.replace(/'/g, "''")}'`, state = join(root, 'chat-draft.json')
+    const ps = (body: string): string[] => {
+      const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `$ErrorActionPreference='Stop'; . ${q(repoPath('scripts', 'draft-rule.ps1'))}; ${body}`], { encoding: 'utf8' })
+      expect(r.stderr).toBe('')
+      return r.stdout.trim().split(/\r?\n/)
+    }
+    const at = (min: number, text: string) => `[bool](Get-AbandonedSince ${q(state)} ${q(text)} ([datetime]'2026-12-26T12:00:00Z').AddMinutes(${min}))`
+    expect(ps([at(0, 've'), at(29.9, 've'), at(30, 've'), at(31, 've '), at(60, 've '), at(61, 've '), at(62, 'Ve '), at(5, 'Ve '), at(34, 'Ve '), at(35, 'Ve ')].join('; ')))
+      .toEqual(['False', 'False', 'True', 'False', 'False', 'True', 'False', 'False', 'False', 'True'])
+    expect(ps(`${at(0, 'private words')}; [bool](Get-AbandonedSince '' 'x' (Get-Date))`)).toEqual(['False', 'False'])
+    expect(readFileSync(state, 'utf8')).not.toContain('private')
+    writeFileSync(state, '{broken')
+    expect(ps(`${at(90, 've')}; ${at(120, 've')}`)).toEqual(['False', 'True'])
+    // what may be sent: the marker, the whole draft, the line; a letter missing, changed or typed in between is not it
+    const box = (d: string) => `($DraftMarker + "${d}\`n\`n" + '[kov3] a line')`
+    expect(ps(`Test-DraftCarried ${box('ve')} 've' '[kov3] a line'; Test-DraftCarried ${box('v')} 've' '[kov3] a line'; Test-DraftCarried ${box('Ve')} 've' '[kov3] a line'; Test-DraftCarried ${box('ve x')} 've' '[kov3] a line'`)).toEqual(['True', 'False', 'False', 'False'])
+    expect(ps(`Test-DraftReady ${box('ve')} '[kov3] a line'; Test-DraftReady ${box('ve')} '[kov3] another'; Test-DraftReady 've [kov3] a line' '[kov3] a line'`)).toEqual(['True', 'False', 'False'])
+  })
+
   it('waits behind a screensaver only when it asks for a sign-in; a plain one is to be ended', () => {
     const run = (secure: string) => spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', repoPath('scripts', 'live-notify.ps1'), '-Text', '[test] never typed', '-InputDesktop', 'Screen-saver'], { encoding: 'utf8', env: { ...process.env, BION_TEST_SAVER_SECURE: secure } })
     const signIn = run('1'), plain = run('0')

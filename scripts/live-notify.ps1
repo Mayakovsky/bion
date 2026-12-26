@@ -4,16 +4,19 @@
 # exits 1 (loudly) if every attempt failed, so the sender knows Desktop was NOT told; exits 4 at once when the screen is locked or a
 # screensaver with sign-in runs: Windows then refuses simulated keys ("Access is denied"), and the daemon types the line after the unlock
 # (src/notify/delivery.ts). A plain screensaver is only burn protection: it is ended with a mouse movement and the line typed at once (Forces, 25 Dec 2026). -InputDesktop is for the test: the name to believe instead of asking Windows.
-# usage: powershell -NoProfile -ExecutionPolicy Bypass -STA -File live-notify.ps1 (-Text "<line>" | -TextFile <path>) [-Attempts 12] [-DelayMs 5000] [-Log <path>]
+# usage: powershell -NoProfile -ExecutionPolicy Bypass -STA -File live-notify.ps1 (-Text "<line>" | -TextFile <path>) [-Attempts 12] [-DelayMs 5000] [-Log <path>] [-DraftState <path>]
+# -DraftState: where the abandoned-draft rule (draft-rule.ps1) keeps its clock. Without it, text in the box always holds the line.
 param(
   [string]$Text = '',
   [string]$TextFile = '',
   [int]$Attempts = 12,
   [int]$DelayMs = 5000,
   [string]$Log = '',
+  [string]$DraftState = '',
   [string]$InputDesktop = ''
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'draft-rule.ps1')
 function Say([string]$m) {
   Write-Output $m
   if ($Log) { try { Add-Content -Path $Log -Value ("{0} {1}" -f (Get-Date -Format o), $m) -Encoding utf8 } catch {} }
@@ -97,6 +100,16 @@ function Find-ByName($root, [string]$name, $ctype) {
   return $root.FindFirst($TS::Descendants, $and)
 }
 
+# paste through the clipboard (reliable for long text), then restore what was there
+function Send-Paste([string]$keys, [string]$what) {
+  $old = $null; try { $old = [System.Windows.Forms.Clipboard]::GetText() } catch {}
+  [System.Windows.Forms.Clipboard]::SetText($what)
+  [System.Windows.Forms.SendKeys]::SendWait($keys)
+  [System.Windows.Forms.SendKeys]::SendWait('^v')
+  Start-Sleep -Milliseconds 400
+  if ($old) { try { [System.Windows.Forms.Clipboard]::SetText($old) } catch {} }
+}
+
 $ended = ''
 for ($i = 1; $i -le $Attempts; $i++) {
   $desk = Get-InputDesktop
@@ -108,18 +121,32 @@ for ($i = 1; $i -le $Attempts; $i++) {
     if (-not $win) { throw 'Claude window not found' }
     $box = Find-ByName $win 'Write your prompt to Claude' ([System.Windows.Automation.ControlType]::Edit)
     if (-not $box) { throw 'prompt box not found' }
-    # never overwrite a draft Forces is typing: wait until the box is empty
+    # never overwrite a draft Forces is typing: wait until the box is empty, or its text is abandoned (draft-rule.ps1)
     $vp = $null; try { $vp = $box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern) } catch {}
-    if ($vp -and $vp.Current.Value.Trim().Length -gt 0) { throw 'prompt box has text in it (Forces typing?)' }
+    $draft = ''; $since = $null; $carried = ''
+    if ($vp -and $vp.Current.Value.Trim().Length -gt 0) {
+      $draft = $vp.Current.Value
+      $since = Get-AbandonedSince $DraftState $draft (Get-Date)
+      if (-not $since) { throw 'prompt box has text in it (Forces typing?)' }
+    } else { Clear-DraftSeen $DraftState }
     $box.SetFocus()
     Start-Sleep -Milliseconds 300
-    # paste through the clipboard (reliable for long text), then restore what was there
-    $old = $null; try { $old = [System.Windows.Forms.Clipboard]::GetText() } catch {}
-    [System.Windows.Forms.Clipboard]::SetText($Text)
-    [System.Windows.Forms.SendKeys]::SendWait('^a')
-    [System.Windows.Forms.SendKeys]::SendWait('^v')
-    Start-Sleep -Milliseconds 400
-    if ($old) { try { [System.Windows.Forms.Clipboard]::SetText($old) } catch {} }
+    if (-not $draft) { Send-Paste '^a' $Text }
+    else {
+      if ($vp.Current.Value -cne $draft) { throw 'prompt box has text in it (Forces typing?)' }
+      if (-not (Test-DraftReady $draft $Text)) {
+        # typed around the draft, never over it: nothing here selects or deletes
+        Send-Paste '^{END}' "`n`n$Text"
+        Send-Paste '^{HOME}' $DraftMarker
+        $now = $vp.Current.Value
+        if (-not (Test-DraftCarried $now $draft $Text)) {
+          Set-DraftSeen $DraftState $now (Get-Date) # someone typed just then, or the app did something else: 30 quiet minutes again
+          throw 'prompt box has text in it (an old draft could not be marked cleanly; nothing sent, nothing removed)'
+        }
+        Set-DraftSeen $DraftState $now $since # should Send fail, the next try only sends
+      }
+      $carried = ", with a draft of $($draft.Trim().Length) characters left since $($since.ToLocalTime().ToString('HH:mm'))"
+    }
     $send = Find-ByName $win 'Send message' ([System.Windows.Automation.ControlType]::Button)
     if (-not $send) { throw 'Send button not found (text not pasted?)' }
     $send.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
@@ -127,7 +154,8 @@ for ($i = 1; $i -le $Attempts; $i++) {
     # proof: the Send button is gone or the box is empty once the message left
     $after = Find-ByName $win 'Send message' ([System.Windows.Automation.ControlType]::Button)
     if ($after -and $after.Current.IsEnabled) { throw 'Send button still active after click' }
-    Say "live-notify sent (attempt $i$ended): $Text [into: $($win.Current.Name)]"
+    Say "live-notify sent (attempt $i$ended$carried): $Text [into: $($win.Current.Name)]"
+    Clear-DraftSeen $DraftState
     exit 0
   } catch {
     Say "live-notify attempt $i/$Attempts failed$($ended): $($_.Exception.Message)"
