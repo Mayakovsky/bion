@@ -95,4 +95,12 @@ describe('the conversation pin', () => {
     expect(out.slice(2, 4)).toEqual(Array(2).fill('[expected the conversation <<Our desk - 2>>]'))
     expect(out.slice(4)).toEqual(Array(2).fill(expect.stringContaining('no conversation is configured')))
   })
+  it.runIf(process.platform === 'win32')('an app that hides its page is nudged: resize first, focus only if that fails, and no box is no box', () => {
+    const step = (name: string, opens: boolean): string => `@{ Name = '${name}'; Do = { $script:ran += '${name} '; ${opens ? '$script:open = $true' : ''} } }`
+    const run = (a: string, b: string): string => `$script:ran = ''; $script:open = $false; $r = Invoke-PageWake { if ($script:open) { 'box' } } @(${a}, ${b}) 2 10; "$($script:ran)| $($r.By) | $($r.Box)"`
+    const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `$ErrorActionPreference='Stop'; . '${repoPath('scripts', 'page-wake.ps1')}'; ` +
+      [run(step('resize', true), step('focus', true)), run(step('resize', false), step('focus', true)), run(step('resize', false), step('focus', false)), run("@{ Name = 'bad'; Do = { throw 'x' } }", step('focus', true))].join('; ')], { encoding: 'utf8' })
+    expect(r.stderr).toBe('')
+    expect(r.stdout.trim().split(/\r?\n/).map((l) => l.trim())).toEqual(['resize | resize | box', 'resize focus | focus | box', 'resize focus |  |', 'focus | focus | box'])
+  })
 })
