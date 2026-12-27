@@ -18,6 +18,9 @@ import type { NotifyFn } from './ntfy.js'
 // disk write failed, notifies were switched off) becomes a held notice there and then, and faults to the phone like any other.
 
 export const FAULT_AFTER_MS = 10 * 60_000
+/** The short fuse (Forces, mail 5f62f178, 26 Dec 2026): another chat in front or text in the box means somebody is at the PC and can act now;
+ *  and an agent that stands still on a question whose line cannot be typed costs the most, whatever the cause (notify/stall.ts). */
+export const SHORT_FAULT_MS = 2 * 60_000
 /** Typing a line that was pushed long ago helps nobody. */
 export const DROP_AFTER_MS = 3 * 24 * 60 * 60_000
 
@@ -209,16 +212,23 @@ export async function faultUndelivered(send: NotifyFn, root?: string, now = Date
   return lost
 }
 
+/** Why lines cannot be typed, in words for the phone; '' when none of these is blocked. A lock is not a blockage: it ends by itself. */
+export function blockedWhy(held: Held[]): string {
+  const stuck = held.filter((h) => h.blocked), chat = stuck.find((h) => h.blocked!.chat)?.blocked!.chat
+  if (!stuck.length) return ''
+  if (chat) return `The Claude app shows another chat: ${chat}. Open it, or if it was renamed, put its new title in .bion/state/chat-title.txt.`
+  if (stuck.some((h) => h.blocked!.draft)) return 'The chat box in the Claude app holds unsent text. Send it or clear it, and they are typed within a minute. Left unchanged for 30 minutes, it is sent along with them, marked as your unsent draft.'
+  return 'The Claude app cannot be typed into: is it open, on a conversation?'
+}
+
 /** Lines that were pushed but cannot be typed although the screen is open: on 26 Dec 2026 two forgotten characters in the chat box kept every
  *  line out for an hour, and only the log knew. The box may hold a draft of Forces's, so it is never cleared; the phone says it, once
  *  until everything held is typed. After 30 minutes unchanged the draft goes out with the lines (scripts/draft-rule.ps1). */
 export async function faultBlocked(send: NotifyFn, root?: string, now = Date.now()): Promise<Held[]> {
   const held = heldNotices(root).filter((h) => h.blocked)
-  const late = held.filter((h) => now - Date.parse(h.blocked!.since) > FAULT_AFTER_MS)
+  const late = held.filter((h) => now - Date.parse(h.blocked!.since) > (h.blocked!.chat || h.blocked!.draft ? SHORT_FAULT_MS : FAULT_AFTER_MS))
   if (!late.length || held.some((h) => h.blocked!.said)) return []
-  const chat = late.find((h) => h.blocked!.chat)?.blocked!.chat
-  const why = chat ? `The Claude app shows another chat: ${chat}. Open it, or if it was renamed, put its new title in .bion/state/chat-title.txt.` : late.some((h) => h.blocked!.draft) ? 'The chat box in the Claude app holds unsent text. Send it or clear it, and they are typed within a minute. Left unchanged for 30 minutes, it is sent along with them, marked as your unsent draft.' : 'The Claude app cannot be typed into: is it open, on a conversation?'
-  const r = await send({ title: 'Bion COMMS FAULT', message: `${held.length} chat line(s) to the Desk cannot be typed. ${why} The mail itself is in the box.`, priority: 4, tags: ['bion', 'warning'] })
+  const r = await send({ title: 'Bion COMMS FAULT', message: `${held.length} chat line(s) to the Desk cannot be typed. ${blockedWhy(late)} The mail itself is in the box.`, priority: 4, tags: ['bion', 'warning'] })
   if (!r.sent) {
     if (r.dryRun) return []
     throw new Error(`ntfy refused the comms fault (${r.status}), trying again at the next check`)

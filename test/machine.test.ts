@@ -69,15 +69,15 @@ describe('the disk guard', () => {
 })
 
 describe('the conversation pin', () => {
-  it('another chat holds the line and rings after 10 minutes with the title it expects', async () => {
+  it('another chat holds the line and rings after 2 minutes with the title it expects', async () => {
     process.env.BION_STATE_DIR = root
     try {
       const pushed: NotifyInput[] = [], keep = async (i: NotifyInput) => { pushed.push(i); return { sent: true, dryRun: false, status: 200 } }
       hold({ id: 'a1', from: 'kov3', to: 'desktop3', intent: 'report', line: '[kov3] private words', at: new Date(t0).toISOString(), pushKey: 'k', pushed: { at: new Date(t0).toISOString(), by: 'outbox' } })
       const wrong = async () => ({ ok: false, output: 'LIVE-NOTIFY WRONG CHAT: expected the conversation <<Our desk, 2>>, Desktop was NOT told: [kov3] private words' })
-      await redeliver(wrong, undefined, t0); await redeliver(wrong, undefined, t0 + 9 * min)
-      expect(await faultBlocked(keep, undefined, t0 + 9 * min)).toEqual([])
-      expect(await faultBlocked(keep, undefined, t0 + 11 * min)).toHaveLength(1)
+      await redeliver(wrong, undefined, t0); await redeliver(wrong, undefined, t0 + 2 * min)
+      expect(await faultBlocked(keep, undefined, t0 + 2 * min)).toEqual([])
+      expect(await faultBlocked(keep, undefined, t0 + 3 * min)).toHaveLength(1)
       expect(pushed[0]!.message).toContain('expected the conversation <<Our desk, 2>>')
       expect(pushed[0]!.message).not.toContain('private')
       expect(heldNotices()).toHaveLength(1)
@@ -94,5 +94,13 @@ describe('the conversation pin', () => {
     expect(out.slice(0, 2)).toEqual(['[]', '[]'])
     expect(out.slice(2, 4)).toEqual(Array(2).fill('[expected the conversation <<Our desk - 2>>]'))
     expect(out.slice(4)).toEqual(Array(2).fill(expect.stringContaining('no conversation is configured')))
+  })
+  it.runIf(process.platform === 'win32')('an app that hides its page is nudged: resize first, focus only if that fails, and no box is no box', () => {
+    const step = (name: string, opens: boolean): string => `@{ Name = '${name}'; Do = { $script:ran += '${name} '; ${opens ? '$script:open = $true' : ''} } }`
+    const run = (a: string, b: string): string => `$script:ran = ''; $script:open = $false; $r = Invoke-PageWake { if ($script:open) { 'box' } } @(${a}, ${b}) 2 10; "$($script:ran)| $($r.By) | $($r.Box)"`
+    const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `$ErrorActionPreference='Stop'; . '${repoPath('scripts', 'page-wake.ps1')}'; ` +
+      [run(step('resize', true), step('focus', true)), run(step('resize', false), step('focus', true)), run(step('resize', false), step('focus', false)), run("@{ Name = 'bad'; Do = { throw 'x' } }", step('focus', true))].join('; ')], { encoding: 'utf8' })
+    expect(r.stderr).toBe('')
+    expect(r.stdout.trim().split(/\r?\n/).map((l) => l.trim())).toEqual(['resize | resize | box', 'resize focus | focus | box', 'resize focus |  |', 'focus | focus | box'])
   })
 })

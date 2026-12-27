@@ -42,7 +42,7 @@ describe('held notices', () => {
     expect(typed).toHaveLength(1)
   })
 
-  it('pushed, but the chat box holds a draft: after 10 minutes the phone is told once, until all is typed; a lock never rings', async () => {
+  it('pushed, but the chat box holds a draft: after 2 minutes the phone is told once, until all is typed; a lock never rings', async () => {
     const t0 = Date.now(), min = 60_000, sent: NotifyInput[] = []
     const send = async (i: NotifyInput) => { sent.push(i); return { sent: true, dryRun: false, status: 200 } }
     const draft = async () => ({ ok: false, output: 'live-notify attempt 1/1 failed: prompt box has text in it (Forces typing?)\nLIVE-NOTIFY FAILED after 1 attempts' })
@@ -51,10 +51,10 @@ describe('held notices', () => {
     await redeliver(locked, undefined, t0)
     expect(await faultBlocked(send, undefined, t0 + 60 * min)).toEqual([])
     await redeliver(draft, undefined, t0 + 60 * min)
-    expect(await faultBlocked(send, undefined, t0 + 69 * min)).toEqual([])
-    await redeliver(draft, undefined, t0 + 70 * min) // the clock runs from the first failure
-    await expect(faultBlocked(async () => ({ sent: false, dryRun: false, status: 429 }), undefined, t0 + 71 * min)).rejects.toThrow(/429/)
-    expect(await faultBlocked(send, undefined, t0 + 71 * min)).toHaveLength(1)
+    expect(await faultBlocked(send, undefined, t0 + 62 * min)).toEqual([])
+    await redeliver(draft, undefined, t0 + 62 * min) // the clock runs from the first failure
+    await expect(faultBlocked(async () => ({ sent: false, dryRun: false, status: 429 }), undefined, t0 + 63 * min)).rejects.toThrow(/429/)
+    expect(await faultBlocked(send, undefined, t0 + 63 * min)).toHaveLength(1)
     hold(notice({ pushed })) // one more joins: same blockage, no second ring
     await redeliver(draft, undefined, t0 + 72 * min)
     expect(await faultBlocked(send, undefined, t0 + 90 * min)).toEqual([])
@@ -65,6 +65,14 @@ describe('held notices', () => {
     hold(notice({ pushed }))
     await redeliver(draft, undefined, t0 + 92 * min)
     expect(await faultBlocked(send, undefined, t0 + 103 * min)).toHaveLength(1)
+  })
+
+  it('nobody proven at the PC (the app is closed or hides its page): the long fuse', async () => {
+    const t0 = Date.now(), min = 60_000, send = async () => ({ sent: true, dryRun: false, status: 200 })
+    hold(notice({ pushed: { at: new Date(t0).toISOString(), status: 200, by: 'outbox' } }))
+    await redeliver(async () => ({ ok: false, output: 'live-notify attempt 1/1 failed: Claude window not found' }), undefined, t0)
+    expect(await faultBlocked(send, undefined, t0 + 9 * min)).toEqual([])
+    expect(await faultBlocked(send, undefined, t0 + 11 * min)).toHaveLength(1)
   })
 
   it('a notice its sender is still typing is left alone; a sender that died leaves it to the daemon; a crash of the typist loses nothing', async () => {

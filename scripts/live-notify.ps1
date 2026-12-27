@@ -20,6 +20,7 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'draft-rule.ps1')
 . (Join-Path $PSScriptRoot 'chat-pin.ps1')
+. (Join-Path $PSScriptRoot 'page-wake.ps1')
 if (-not $ChatFile) { $ChatFile = Join-Path (Split-Path -Parent $PSScriptRoot) '.bion\state\chat-title.txt' } # a daemon started before the pin existed does not pass it
 function Say([string]$m) {
   Write-Output $m
@@ -127,7 +128,14 @@ for ($i = 1; $i -le $Attempts; $i++) {
     $wrong = Test-ChatPin $ChatFile $win.Current.Name
     if ($wrong) { Say "LIVE-NOTIFY WRONG CHAT: $wrong, Desktop was NOT told: $Text"; exit 5 }
     $box = Find-ByName $win 'Write your prompt to Claude' ([System.Windows.Automation.ControlType]::Edit)
-    if (-not $box) { throw 'prompt box not found' }
+    if (-not $box) {
+      # the right chat, but the app hides its page from automation: nudge the window (page-wake.ps1)
+      $page = [BionPage]::HasPage([IntPtr]$win.Current.NativeWindowHandle)
+      $woke = Invoke-PageWake { Find-ByName $win 'Write your prompt to Claude' ([System.Windows.Automation.ControlType]::Edit) } (Get-PageWakeSteps $win)
+      $box = $woke.Box
+      if (-not $box) { throw "prompt box not found (page window $(if ($page) { 'present' } else { 'missing' }), waking it did not help)" }
+      $ended += ", brought the page back with $($woke.By)"
+    }
     # never overwrite a draft Forces is typing: wait until the box is empty, or its text is abandoned (draft-rule.ps1)
     $vp = $null; try { $vp = $box.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern) } catch {}
     $draft = ''; $since = $null; $carried = ''
