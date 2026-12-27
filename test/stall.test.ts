@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { heldNotices, hold } from '../src/notify/delivery.js'
+import { faultBlocked, heldNotices, hold, type Held } from '../src/notify/delivery.js'
 import type { NotifyInput } from '../src/notify/ntfy.js'
 import { faultStalled, STALL_MS } from '../src/notify/stall.js'
 
@@ -88,6 +88,34 @@ describe('something waits on a Desk that does not act', () => {
     await expect(look(t0 + 12 * min, async () => { throw new TypeError('fetch failed') })).rejects.toThrow()
     expect(await look(t0 + 13 * min)).toHaveLength(1)
     expect(heldNotices(root)[0]!.pushed?.by).toBe('fault')
+  })
+})
+
+describe('the short fuse: an agent stands still on a question nobody could be shown', () => {
+  const owe = (id: string, blocked?: Held['blocked']): void => hold({ id, packet: `${id}.md`, from: 'kov3', to: 'desktop3', intent: 'question', line: 'private words', at: new Date(t0).toISOString(), pushKey: 'k', pushed: { at: new Date(t0).toISOString(), by: 'outbox' }, blocked }, root)
+  it('rings after 2 minutes, behind a lock too; a typed line, a report or an agent at work keeps 10', async () => {
+    const id = mail('desktop3', 'blocked', 'kov3/round x')
+    state('kov3', 'idle')
+    expect(await look(t0 + 3 * min)).toEqual([]) // its line was typed: nothing is owed
+    owe(id)
+    state('kov3', 'working')
+    expect(await look(t0 + 3 * min)).toEqual([])
+    state('kov3', 'idle')
+    expect(await look(t0 + 2 * min)).toEqual([])
+    expect(await look(t0 + 3 * min)).toMatchObject([{ key: id }])
+    const r = mail('desktop3', 'report', 'kov3/round x', t0 + 5 * min); owe(r)
+    expect(await look(t0 + 9 * min)).toEqual([])
+    expect(await look(t0 + 16 * min)).toMatchObject([{ key: r }])
+  })
+  it('says what keeps the line out, and the blocked-line fault does not ring for the same thing again', async () => {
+    const id = mail('desktop3', 'question', 'kov3/round x')
+    state('kov3', 'down')
+    owe(id, { since: new Date(t0).toISOString(), draft: false, chat: 'expected the conversation <<Our desk>>' })
+    expect(await look(t0 + 3 * min)).toHaveLength(1)
+    expect(rings[0]!.message).toMatch(/kov3 waits on desktop3 for 3 min[^]*another chat: expected the conversation <<Our desk>>/)
+    expect(rings[0]!.message).not.toContain('private')
+    expect(await faultBlocked(send, root, t0 + 4 * min)).toEqual([])
+    expect(rings).toHaveLength(1)
   })
 })
 
