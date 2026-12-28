@@ -116,6 +116,7 @@ function Send-Paste([string]$keys, [string]$what) {
 }
 
 $ended = ''
+$putOut = $false # this run lit a dark display with nobody at the PC: it is put out again
 for ($i = 1; $i -le $Attempts; $i++) {
   $desk = Get-InputDesktop
   $secure = $desk -eq 'Screen-saver' -and (Test-SaverSecure)
@@ -131,9 +132,12 @@ for ($i = 1; $i -le $Attempts; $i++) {
     if (-not $box) {
       # the right chat, but the app hides its page from automation: nudge the window (page-wake.ps1)
       $page = [BionPage]::HasPage([IntPtr]$win.Current.NativeWindowHandle)
-      $woke = Invoke-PageWake { Find-ByName $win 'Write your prompt to Claude' ([System.Windows.Automation.ControlType]::Edit) } (Get-PageWakeSteps $win)
+      $dark = [BionPage]::IsDark()
+      if ($dark -and [BionPage]::IdleSeconds() -ge 60) { $putOut = $true }
+      $off = if ($dark) { ', display was off' } else { '' }
+      $woke = Invoke-PageWake { Find-ByName $win 'Write your prompt to Claude' ([System.Windows.Automation.ControlType]::Edit) } (Get-PageWakeSteps $win $dark)
       $box = $woke.Box
-      if (-not $box) { throw "prompt box not found (page window $(if ($page) { 'present' } else { 'missing' }), waking it did not help)" }
+      if (-not $box) { throw "prompt box not found (page window $(if ($page) { 'present' } else { 'missing' })$off, waking it did not help)" }
       $ended += ", brought the page back with $($woke.By)"
     }
     # never overwrite a draft Forces is typing: wait until the box is empty, or its text is abandoned (draft-rule.ps1)
@@ -144,6 +148,7 @@ for ($i = 1; $i -le $Attempts; $i++) {
       $since = Get-AbandonedSince $DraftState $draft (Get-Date)
       if (-not $since) { throw 'prompt box has text in it (Forces typing?)' }
     } else { Clear-DraftSeen $DraftState }
+    if ([BionPage]::IdleSeconds() -lt 60) { $putOut = $false } # somebody came
     $box.SetFocus()
     Start-Sleep -Milliseconds 300
     if (-not $draft) { Send-Paste '^a' $Text }
@@ -171,6 +176,7 @@ for ($i = 1; $i -le $Attempts; $i++) {
     $after = Find-ByName $win 'Send message' ([System.Windows.Automation.ControlType]::Button)
     if ($after -and $after.Current.IsEnabled) { throw 'Send button still active after click' }
     Clear-DraftSeen $DraftState
+    if ($putOut) { [BionPage]::Dark() }
     Say "live-notify sent (attempt $i$ended$carried): $Text [into: $($win.Current.Name)]"
     exit 0
   } catch {
@@ -178,5 +184,6 @@ for ($i = 1; $i -le $Attempts; $i++) {
     if ($i -lt $Attempts) { Start-Sleep -Milliseconds $DelayMs }
   }
 }
+if ($putOut -and [BionPage]::IdleSeconds() -ge 60) { [BionPage]::Dark() }
 Say "LIVE-NOTIFY FAILED after $Attempts attempts: Desktop was NOT told: $Text"
 exit 1
