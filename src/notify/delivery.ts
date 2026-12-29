@@ -16,11 +16,15 @@ import type { NotifyFn } from './ntfy.js'
 // The backstop (Desk directive d6901beb, 25 Dec 2026) starts from the mailbox, not from the sender: the same checker looks at every
 // content packet that lies unread in a Desk's box after FAULT_AFTER_MS. One that no sender ever put on the record (it was cut off, its
 // disk write failed, notifies were switched off) becomes a held notice there and then, and faults to the phone like any other.
+// For a question or a block that is after SHORT_FAULT_MS: the short fuse in stall.ts goes by the held notice, so without one it was blind
+// to a mail nobody had announced (Desk mail 84e194e6, 29 Dec 2026).
 
 export const FAULT_AFTER_MS = 10 * 60_000
 /** The short fuse (Forces, mail 5f62f178, 26 Dec 2026): another chat in front or text in the box means somebody is at the PC and can act now;
  *  and an agent that stands still on a question whose line cannot be typed costs the most, whatever the cause (notify/stall.ts). */
 export const SHORT_FAULT_MS = 2 * 60_000
+/** With one of these its sender stands still until a Desk acts. */
+export const ASKS: ReadonlySet<string> = new Set(['question', 'blocked', 'need', 'ready', 'escalate'])
 /** Typing a line that was pushed long ago helps nobody. */
 export const DROP_AFTER_MS = 3 * 24 * 60 * 60_000
 
@@ -96,12 +100,17 @@ export function adoptUnnoticed(desks: readonly string[], opts: { root?: string; 
     if (known.has(packet)) continue
     try {
       const at = statSync(path).mtimeMs
-      if (at < since || now - at <= FAULT_AFTER_MS) continue
+      if (at < since || now - at <= SHORT_FAULT_MS) continue
+      let after = FAULT_AFTER_MS
       let m: { intent: string; note?: string; fields: Record<string, string> }
-      try { m = parse(readFileSync(path, 'utf8')) } catch (err) {
+      try {
+        m = parse(readFileSync(path, 'utf8'))
+        if (ASKS.has(m.intent)) after = SHORT_FAULT_MS
+      } catch (err) {
         if (!existsSync(path)) continue // its Desk read it just now
         m = { intent: 'blocked', note: `a packet that cannot be read (${(err as Error).name})`, fields: {} }
       }
+      if (now - at <= after) continue
       const by = m.fields['sent-by'] ?? 'a sender that gives no name'
       if (!(POLICY[m.intent]?.chat ?? mayWait(m.intent))) continue
       const id = basename(packet, '.md')

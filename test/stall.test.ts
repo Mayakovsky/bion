@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { faultBlocked, heldNotices, hold, type Held } from '../src/notify/delivery.js'
+import { adoptUnnoticed, delivered, faultBlocked, faultUndelivered, heldNotices, hold, type Held } from '../src/notify/delivery.js'
 import type { NotifyInput } from '../src/notify/ntfy.js'
 import { faultStalled, STALL_MS } from '../src/notify/stall.js'
 
@@ -22,7 +22,8 @@ const state = (agent: string, s: string): void => writeFileSync(join(root, `${ag
 const move = (who: string, id: string, to: string): void => renameSync(file(who, 'unread', id), file(who, to, id))
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'bion-stall-')); mailRoot = join(root, 'mail'); rings = []; t0 = Date.now() - 60 * min
+  root = mkdtempSync(join(tmpdir(), 'bion-stall-')); mailRoot = join(root, 'mail'); rings = []
+  t0 = Math.floor(Date.now() / 1000) * 1000 - 60 * min // whole seconds: Linux cuts a file time to the microsecond, so a mail could look older than it is at an exact mark
   writeFileSync(join(root, 'stall.json'), JSON.stringify({ since: new Date(t0 - min).toISOString(), rung: [] }))
 })
 
@@ -106,6 +107,22 @@ describe('the short fuse: an agent stands still on a question nobody could be sh
     const r = mail('desktop3', 'report', 'kov3/round x', t0 + 5 * min); owe(r)
     expect(await look(t0 + 9 * min)).toEqual([])
     expect(await look(t0 + 16 * min)).toMatchObject([{ key: r }])
+  })
+  it('a question its sender never announced rings after 2 minutes too, once, and its line is owed; a report keeps 10, an announced one is left alone', async () => {
+    const check = async (at: number) => { adoptUnnoticed(['desktop3'], { root, mailRoot, now: at }); const s = await look(at); await faultUndelivered(send, root, at); return s } // as cli/checkHeartbeat.ts does
+    await check(t0 - min / 2) // the record of announced mail begins
+    state('kov3', 'idle')
+    const r = mail('desktop3', 'report', 'kov3/round x', t0 - 1000), q = mail('desktop3', 'need', 'kov3/round x')
+    expect(await check(t0 + 1.9 * min)).toEqual([])
+    expect(heldNotices(root)).toEqual([])
+    expect((await check(t0 + 3 * min)).map((s) => s.key).sort()).toEqual([q, r].sort()) // what else waits goes along
+    expect(heldNotices(root).map((h) => h.packet)).toEqual([`${q}.md`])
+    for (let m = 4; m < 10; m++) await check(t0 + m * min)
+    expect(rings).toHaveLength(1)
+    const told = mail('desktop3', 'need', 'kov3/round x', t0 + 20 * min)
+    owe(told); delivered(told, root)
+    expect(await check(t0 + 23 * min)).toEqual([])
+    expect(heldNotices(root).map((h) => h.id)).not.toContain(told)
   })
   it('says what keeps the line out, and the blocked-line fault does not ring for the same thing again', async () => {
     const id = mail('desktop3', 'question', 'kov3/round x')
