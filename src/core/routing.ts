@@ -35,11 +35,13 @@ export interface RouteResult {
 // This file is the one door to a mailbox: every packet in Bion passes enqueuePacket, which refuses one that is in no class of the policy
 // table (comms/policy.ts). test/policy.test.ts fails when another module writes a message row, a publish intent or a mail file.
 
-/** The message row and its publish intent, in the caller's transaction. */
+/** The message row and its publish intent, in the caller's transaction. One id everywhere: the packet file is named after its message
+ *  (Desk mail bd948e4b); mail from before 29 Dec 2026 keeps a file name of its own. */
 export async function enqueuePacket(client: pg.PoolClient, input: RouteInput): Promise<RouteResult> {
   policyOfBody(input.body)
-  const finalPath = join(mailboxRoot(input.mailRoot), input.recipient, ...(input.project ? [input.project] : []), 'unread', `${randomUUID()}.md`)
-  const { message, deduped } = await send({ sender: input.sender, recipient: input.recipient, thread: input.thread, type: input.type, summary: input.summary, body: input.body, bodyPath: finalPath, origin: input.origin, project: input.project }, client)
+  const id = randomUUID()
+  const finalPath = join(mailboxRoot(input.mailRoot), input.recipient, ...(input.project ? [input.project] : []), 'unread', `${id}.md`)
+  const { message, deduped } = await send({ id, sender: input.sender, recipient: input.recipient, thread: input.thread, type: input.type, summary: input.summary, body: input.body, bodyPath: finalPath, origin: input.origin, project: input.project }, client)
   if (!deduped) await enqueueOutbox({ kind: 'publish', dedupKey: `publish:${message.id}`, payload: { messageId: message.id, finalPath, body: input.body } }, client)
   return { message, deduped, finalPath }
 }
