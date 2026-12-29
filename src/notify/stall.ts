@@ -6,7 +6,7 @@ import { stateDir } from '../core/agentState.js'
 import { deskFor } from '../core/hookPackets.js'
 import { liveWakeRun } from '../core/wakeRecord.js'
 import { listBox, type Box } from '../mailbox/mailbox.js'
-import { blockedWhy, heldNotices, noticeLog, patchHeld, SHORT_FAULT_MS, type Held } from './delivery.js'
+import { ASKS, blockedWhy, heldNotices, noticeLog, patchHeld, SHORT_FAULT_MS, type Held } from './delivery.js'
 import type { NotifyFn } from './ntfy.js'
 
 // The loop-stall net (Desk mail 743a754a, 26 Dec 2026). One question a minute, asked by the heartbeat checker, so without the daemon and
@@ -26,7 +26,6 @@ import type { NotifyFn } from './ntfy.js'
 
 export const STALL_MS = 10 * 60_000
 const DESKS = ['desktop', 'desktop2', 'desktop3', 'desktop4'], KOVS = ['kov', 'kov2', 'kov3', 'kov4']
-const ASKS = new Set(['question', 'blocked', 'need', 'ready', 'escalate'])
 
 export interface Stall { key: string; desk: string | null; who: string; leg: 'mail' | 'agent' | 'round' | 'unreadable'; at: number; what: string; idle?: true }
 interface Packet { id: string; box: Box; at: number; moved: number; intent: string; by: string; agent: string }
