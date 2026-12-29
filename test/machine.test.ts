@@ -101,7 +101,7 @@ describe('the conversation pin', () => {
     const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `$ErrorActionPreference='Stop'; . '${repoPath('scripts', 'page-wake.ps1')}'; ` +
       [run(step('resize', true), step('focus', true)), run(step('resize', false), step('focus', true)), run(step('resize', false), step('focus', false)), run("@{ Name = 'bad'; Do = { throw 'x' } }", step('focus', true))].join('; ')], { encoding: 'utf8' })
     expect(r.stderr).toBe('')
-    expect(r.stdout.trim().split(/\r?\n/).map((l) => l.trim())).toEqual(['resize | resize | box', 'resize focus | focus | box', 'resize focus |  |', 'focus | focus | box'])
+    expect(r.stdout.trim().split(/\r?\n/).map((l) => l.trim())).toEqual(['resize | resize | box', 'resize focus | focus, after resize | box', 'resize focus |  |', 'focus | focus | box'])
   })
   it.runIf(process.platform === 'win32')('a dark display is lit before anything else is tried; a lit one is left alone', () => {
     const names = (dark: string): string => `$s = Get-PageWakeSteps @{ Current = @{ NativeWindowHandle = 0 } } ${dark}; $s[0].Name`

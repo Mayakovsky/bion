@@ -85,16 +85,18 @@ function Get-PageWakeSteps($win, [bool]$dark = [BionPage]::IsDark(), [bool]$away
   return ,$steps
 }
 
-# Runs the steps until $find returns the prompt box. Returns @{ Box; By; Notes }: By names the step that helped; Box is $null when none did.
+# Runs the steps until $find returns the prompt box. Returns @{ Box; By; Notes }: By names the step after which the box was there, and the
+# steps before it, which may have done the work (29 Dec 2026: 'a resize' got the credit right after the uncovering). Box is $null when none helped.
 function Invoke-PageWake([scriptblock]$find, $steps, [int]$tries = 6, [int]$waitMs = 500) {
-  $notes = @()
+  $notes = @(); $before = @()
   foreach ($s in $steps) {
     try { $notes += @(& $s.Do | Where-Object { $_ -is [string] }) } catch { $notes += "$($s.Name) failed: $($_.Exception.Message)"; continue }
     for ($n = 0; $n -lt $tries; $n++) {
       Start-Sleep -Milliseconds $waitMs
       $box = & $find
-      if ($box) { return @{ Box = $box; By = $s.Name; Notes = $notes } }
+      if ($box) { return @{ Box = $box; By = $s.Name + $(if ($before) { ", after $($before -join ' and ')" }); Notes = $notes } }
     }
+    $before += $s.Name
   }
   return @{ Box = $null; By = ''; Notes = $notes }
 }
