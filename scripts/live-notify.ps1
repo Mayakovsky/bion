@@ -116,11 +116,17 @@ function Send-Paste([string]$keys, [string]$what) {
 }
 
 $ended = ''
+$saverEnded = $null # when this run ended a screensaver: its own mouse movement then resets the idle clock
+# Nobody uses the PC: a minute without input, or a screensaver ran and nothing but our own nudge came since.
+function Test-Away { $idle = [BionPage]::IdleSeconds(); return $idle -ge 60 -or ($saverEnded -and $idle -ge ((Get-Date) - $saverEnded).TotalSeconds - 0.5) }
+$behind = [IntPtr]::Zero # the window that covered Claude when this run raised it: it goes back in front
+function Restore-Front { if ($script:behind -eq [IntPtr]::Zero) { return }; $c = $script:behind; $script:behind = [IntPtr]::Zero
+  $said = Restore-Cover ([IntPtr]$win.Current.NativeWindowHandle) $c; if ($said) { Say "live-notify: $said" } }
 $putOut = $false # this run lit a dark display with nobody at the PC: it is put out again
 for ($i = 1; $i -le $Attempts; $i++) {
   $desk = Get-InputDesktop
   $secure = $desk -eq 'Screen-saver' -and (Test-SaverSecure)
-  if ($desk -eq 'Screen-saver' -and -not $secure) { Stop-Saver; $desk = Get-InputDesktop; if ($desk -eq 'Default') { $ended = ', ended a screensaver first' } }
+  if ($desk -eq 'Screen-saver' -and -not $secure) { Stop-Saver; $saverEnded = Get-Date; $desk = Get-InputDesktop; if ($desk -eq 'Default') { $ended = ', ended a screensaver first' } }
   if ($desk -ne 'Default') { $why = if ($desk -eq 'Screen-saver') { if ($secure) { 'a screensaver with sign-in runs' } else { 'the screensaver did not end' } } else { 'the screen is locked' }; Say "LIVE-NOTIFY HELD: $why ($desk), Desktop was NOT told: $Text"; exit 4 }
   try {
     $win = Find-ClaudeWindow
@@ -133,9 +139,14 @@ for ($i = 1; $i -le $Attempts; $i++) {
       # the right chat, but the app hides its page from automation: nudge the window (page-wake.ps1)
       $page = [BionPage]::HasPage([IntPtr]$win.Current.NativeWindowHandle)
       $dark = [BionPage]::IsDark()
-      if ($dark -and [BionPage]::IdleSeconds() -ge 60) { $putOut = $true }
+      $away = Test-Away
+      $cover = [BionPage]::Cover([IntPtr]$win.Current.NativeWindowHandle)
+      if ($dark -and $away) { $putOut = $true }
+      if ($cover -ne [IntPtr]::Zero -and $away) { $behind = $cover }
       $off = if ($dark) { ', display was off' } else { '' }
-      $woke = Invoke-PageWake { Find-ByName $win 'Write your prompt to Claude' ([System.Windows.Automation.ControlType]::Edit) } (Get-PageWakeSteps $win $dark)
+      if ($cover -ne [IntPtr]::Zero) { $off += ", covered by $([BionPage]::Owner($cover))$(if (-not $away) { ', left alone because the PC is in use' })" }
+      $woke = Invoke-PageWake { Find-ByName $win 'Write your prompt to Claude' ([System.Windows.Automation.ControlType]::Edit) } (Get-PageWakeSteps $win $dark $away $cover)
+      foreach ($n in $woke.Notes) { Say "live-notify: $n" }
       $box = $woke.Box
       if (-not $box) { throw "prompt box not found (page window $(if ($page) { 'present' } else { 'missing' })$off, waking it did not help)" }
       $ended += ", brought the page back with $($woke.By)"
@@ -148,9 +159,12 @@ for ($i = 1; $i -le $Attempts; $i++) {
       $since = Get-AbandonedSince $DraftState $draft (Get-Date)
       if (-not $since) { throw 'prompt box has text in it (Forces typing?)' }
     } else { Clear-DraftSeen $DraftState }
-    if ([BionPage]::IdleSeconds() -lt 60) { $putOut = $false } # somebody came
+    if (-not (Test-Away)) { $putOut = $false; $behind = [IntPtr]::Zero } # somebody came: their windows are theirs
     $box.SetFocus()
     Start-Sleep -Milliseconds 300
+    # keys go to whatever window has the focus: without it, the line would be pasted into somebody's work
+    $h = [IntPtr]$win.Current.NativeWindowHandle
+    if ([BionPage]::Front() -ne $h -and -not [BionPage]::Focus($h)) { throw "Windows refused the focus, $([BionPage]::Owner([BionPage]::Front())) kept it; nothing typed" }
     if (-not $draft) { Send-Paste '^a' $Text }
     else {
       if ($vp.Current.Value -cne $draft) { throw 'prompt box has text in it (Forces typing?)' }
@@ -176,6 +190,7 @@ for ($i = 1; $i -le $Attempts; $i++) {
     $after = Find-ByName $win 'Send message' ([System.Windows.Automation.ControlType]::Button)
     if ($after -and $after.Current.IsEnabled) { throw 'Send button still active after click' }
     Clear-DraftSeen $DraftState
+    Restore-Front
     if ($putOut) { [BionPage]::Dark() }
     Say "live-notify sent (attempt $i$ended$carried): $Text [into: $($win.Current.Name)]"
     exit 0
@@ -184,6 +199,7 @@ for ($i = 1; $i -le $Attempts; $i++) {
     if ($i -lt $Attempts) { Start-Sleep -Milliseconds $DelayMs }
   }
 }
-if ($putOut -and [BionPage]::IdleSeconds() -ge 60) { [BionPage]::Dark() }
+Restore-Front
+if ($putOut -and (Test-Away)) { [BionPage]::Dark() }
 Say "LIVE-NOTIFY FAILED after $Attempts attempts: Desktop was NOT told: $Text"
 exit 1

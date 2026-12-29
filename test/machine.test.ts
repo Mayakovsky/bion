@@ -109,4 +109,12 @@ describe('the conversation pin', () => {
     expect(r.stderr).toBe('')
     expect(r.stdout.trim().split(/\r?\n/)).toEqual(['the display, which was off', 'a resize', 'Boolean'])
   })
+  it.runIf(process.platform === 'win32')('a covered window is uncovered before it is nudged, and only when nobody uses the PC; refusals are remarks', () => {
+    const names = (away: string, cover: string): string => `((Get-PageWakeSteps @{ Current = @{ NativeWindowHandle = 0 } } $false ${away} ([IntPtr]${cover})) | ForEach-Object { $_.Name }) -join '; '`
+    const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `$ErrorActionPreference='Stop'; . '${repoPath('scripts', 'page-wake.ps1')}'; ` +
+      [names('$true', '1'), names('$false', '1'), names('$true', '0'),
+        `$w = Invoke-PageWake { } @(@{ Name = 'a'; Do = { 'Windows refused it' } }, @{ Name = 'b'; Do = { $true } }, @{ Name = 'c'; Do = { throw 'x' } }) 1 10; "$($w.Box)|$($w.Notes -join ', ')"`].join('; ')], { encoding: 'utf8' })
+    expect(r.stderr).toBe('')
+    expect(r.stdout.trim().split(/\r?\n/)).toEqual([expect.stringMatching(/^uncovering it \(it was behind .+\); a resize; the focus$/), 'a resize', 'a resize; the focus', '|Windows refused it, c failed: x'])
+  })
 })
