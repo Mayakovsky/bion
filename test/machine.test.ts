@@ -101,12 +101,20 @@ describe('the conversation pin', () => {
     const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `$ErrorActionPreference='Stop'; . '${repoPath('scripts', 'page-wake.ps1')}'; ` +
       [run(step('resize', true), step('focus', true)), run(step('resize', false), step('focus', true)), run(step('resize', false), step('focus', false)), run("@{ Name = 'bad'; Do = { throw 'x' } }", step('focus', true))].join('; ')], { encoding: 'utf8' })
     expect(r.stderr).toBe('')
-    expect(r.stdout.trim().split(/\r?\n/).map((l) => l.trim())).toEqual(['resize | resize | box', 'resize focus | focus | box', 'resize focus |  |', 'focus | focus | box'])
+    expect(r.stdout.trim().split(/\r?\n/).map((l) => l.trim())).toEqual(['resize | resize | box', 'resize focus | focus, after resize | box', 'resize focus |  |', 'focus | focus | box'])
   })
   it.runIf(process.platform === 'win32')('a dark display is lit before anything else is tried; a lit one is left alone', () => {
     const names = (dark: string): string => `$s = Get-PageWakeSteps @{ Current = @{ NativeWindowHandle = 0 } } ${dark}; $s[0].Name`
     const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `$ErrorActionPreference='Stop'; . '${repoPath('scripts', 'page-wake.ps1')}'; ${names('$true')}; ${names('$false')}; [BionPage]::IsDark().GetType().Name`], { encoding: 'utf8' })
     expect(r.stderr).toBe('')
     expect(r.stdout.trim().split(/\r?\n/)).toEqual(['the display, which was off', 'a resize', 'Boolean'])
+  })
+  it.runIf(process.platform === 'win32')('a covered window is uncovered before it is nudged, and only when nobody uses the PC; refusals are remarks', () => {
+    const names = (away: string, cover: string): string => `((Get-PageWakeSteps @{ Current = @{ NativeWindowHandle = 0 } } $false ${away} ([IntPtr]${cover})) | ForEach-Object { $_.Name }) -join '; '`
+    const r = spawnSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `$ErrorActionPreference='Stop'; . '${repoPath('scripts', 'page-wake.ps1')}'; ` +
+      [names('$true', '1'), names('$false', '1'), names('$true', '0'),
+        `$w = Invoke-PageWake { } @(@{ Name = 'a'; Do = { 'Windows refused it' } }, @{ Name = 'b'; Do = { $true } }, @{ Name = 'c'; Do = { throw 'x' } }) 1 10; "$($w.Box)|$($w.Notes -join ', ')"`].join('; ')], { encoding: 'utf8' })
+    expect(r.stderr).toBe('')
+    expect(r.stdout.trim().split(/\r?\n/)).toEqual([expect.stringMatching(/^uncovering it \(it was behind .+\); a resize; the focus$/), 'a resize', 'a resize; the focus', '|Windows refused it, c failed: x'])
   })
 })
