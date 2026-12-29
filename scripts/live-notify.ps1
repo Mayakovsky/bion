@@ -135,14 +135,14 @@ for ($i = 1; $i -le $Attempts; $i++) {
     $wrong = Test-ChatPin $ChatFile $win.Current.Name
     if ($wrong) { Say "LIVE-NOTIFY WRONG CHAT: $wrong, Desktop was NOT told: $Text"; exit 5 }
     $box = Find-ByName $win 'Write your prompt to Claude' ([System.Windows.Automation.ControlType]::Edit)
+    $away = Test-Away
+    $cover = [BionPage]::Cover([IntPtr]$win.Current.NativeWindowHandle)
+    if ($cover -ne [IntPtr]::Zero -and $away) { $behind = $cover } # also when the box can still be read: typing brings Claude to the front
     if (-not $box) {
       # the right chat, but the app hides its page from automation: nudge the window (page-wake.ps1)
       $page = [BionPage]::HasPage([IntPtr]$win.Current.NativeWindowHandle)
       $dark = [BionPage]::IsDark()
-      $away = Test-Away
-      $cover = [BionPage]::Cover([IntPtr]$win.Current.NativeWindowHandle)
       if ($dark -and $away) { $putOut = $true }
-      if ($cover -ne [IntPtr]::Zero -and $away) { $behind = $cover }
       $off = if ($dark) { ', display was off' } else { '' }
       if ($cover -ne [IntPtr]::Zero) { $off += ", covered by $([BionPage]::Owner($cover))$(if (-not $away) { ', left alone because the PC is in use' })" }
       $woke = Invoke-PageWake { Find-ByName $win 'Write your prompt to Claude' ([System.Windows.Automation.ControlType]::Edit) } (Get-PageWakeSteps $win $dark $away $cover)
