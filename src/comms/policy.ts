@@ -5,7 +5,7 @@ import { isPointer, parse } from './protocol.js'
 // Forces's phone answers, Desk and Kov each waited for the other. A plumbing message says so by its intent (`status`), not by its sender.
 //
 //   chat   typed into the Desk chat (mail to a Desk only; a Kov is woken by any unread mail)
-//   waits  someone may be waiting for the Desk: unread or unanswered for 10 minutes it rings the phone (notify/stall.ts)
+//   waits  someone may be waiting for the Desk: unread or unanswered for 10 minutes the Desk chat is told, then the phone (notify/stall.ts)
 //   reply  only a mail from the Desk ends that wait; for the others a poll does too (Desk ruling 5cb12714)
 //   phone  whoever sends it pushes to the phone at once
 //
