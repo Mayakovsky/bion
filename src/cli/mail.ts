@@ -18,6 +18,7 @@ import { patchWakeRecord, readWakeRecord } from '../core/wakeRecord.js'
 import { callerFromEnv, claimLane, tag, type Caller } from '../core/lane.js'
 import { pushForces } from '../notify/push.js'
 import { policyFor } from '../comms/policy.js'
+import { forcesWaitError } from '../comms/forcesWait.js'
 import { delivered, hold, patchHeld } from '../notify/delivery.js'
 
 // `bion mail send` / `bion mail poll` — CLI over the mailbox that already exists
@@ -146,6 +147,8 @@ export async function sendMail(args: SendArgs, opts: SendOptions = {}): Promise<
     if (args.from !== deskFor(args.to)) throw new Error(`mail send: only ${deskFor(args.to)} may stop ${args.to}`)
     args = { ...args, type: 'stop', fields: { ...args.fields, at: new Date().toISOString() } }
   }
+  const wrong = (DESKTOP_IDS as readonly string[]).includes(args.from) ? forcesWaitError(args.fields) : null
+  if (wrong) throw new Error(`mail send: ${wrong}. Nothing was sent`)
   const msg = pointer(args.intent, { refs: args.refs, fields: args.fields, note: args.note })
   const v = validate(msg)
   if (!v.ok) throw new Error(`mail send: validation failed — ${v.errors.join('; ')}`)
