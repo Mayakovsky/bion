@@ -8,11 +8,11 @@ import { deskFor } from '../core/hookPackets.js'
 import { readAsks } from '../core/lane.js'
 import { liveWakeRun } from '../core/wakeRecord.js'
 import { listBox, type Box } from '../mailbox/mailbox.js'
-import { ASKS, blockedWhy, heldNotices, noticeLog, patchHeld, SHORT_FAULT_MS, type Held } from './delivery.js'
+import { ASKS, blockedWhy, delivered, heldNotices, hold, isHeld, noticeLog, patchHeld, SHORT_FAULT_MS, type Held } from './delivery.js'
 import type { NotifyFn } from './ntfy.js'
 
 // The loop-stall net (Desk mail 743a754a, 26 Dec 2026). One question a minute, asked by the heartbeat checker, so without the daemon and
-// without the database: does something wait on a Desk that has not acted for 10 minutes? Then Forces's phone says who is stuck on whom.
+// without the database: does something wait on a Desk that has not acted for 10 minutes? Then a line says who is stuck on whom.
 // It does not ask who sent the mail or why the Desk is quiet: those questions are how each earlier net got its hole.
 //
 //   mail   a mail that waits (comms/policy.ts) lies unread in a Desk's box, whoever sent it; a question, need or block also after it was read
@@ -21,7 +21,12 @@ import type { NotifyFn } from './ntfy.js'
 //
 // "Acted" is a mail the Desk sent or a poll that consumed mail, after the waiting mail came. Both are read off the files: a packet keeps
 // its write time when it is moved, and Windows stamps the move as its change time. A packet a poll threw out as forged (flagged/) was
-// not read by the Desk, so for that one only a mail counts, as for every question, need or block: reading it is no answer. A file that cannot be read rings too. Each stall rings once.
+// not read by the Desk, so for that one only a mail counts, as for every question, need or block: reading it is no answer. A file that cannot be read counts as a stall too.
+//
+// The ladder (Forces, mail 46a08b05, 29 Dec 2026): first a STALL line in the Desk chat, which wakes the Desk so it can clear the stall itself.
+// Forces's phone is the last resort. It rings once, when that line cannot be typed (2 minutes, or at once if the mail's own line is stuck),
+// or when the stall still stands 10 minutes after the line was typed. The line is a held notice (delivery.ts): the daemon types it, and its
+// file is gone once that is done. A stall that ends first takes an untyped line along.
 //
 // An agent that stands still on a question or a block whose chat line is still not typed rings after 2 minutes, whatever keeps the line out
 // (Forces, mail 5f62f178): nobody has seen the question, and the agent does nothing until somebody does.
@@ -35,8 +40,10 @@ const DESKS = ['desktop', 'desktop2', 'desktop3', 'desktop4'], KOVS = ['kov', 'k
 
 export interface Stall { key: string; desk: string | null; who: string; leg: 'mail' | 'agent' | 'round' | 'unreadable'; at: number; what: string; idle?: true }
 interface Packet { id: string; box: Box; at: number; moved: number; intent: string; by: string; agent: string; fields: Record<string, string>; note: string }
-/** `forces`: what the phone was told of the waits on Forces, `<wait>` for the line and `<wait>!` for the reminder. */
-interface Memory { since: string; rung: string[]; forces?: string[] }
+/** `rung`: the phone was told. `chat`: the Desk was, or is about to be. `forces`: what the phone was told of the waits on Forces, `<wait>` for the line and `<wait>!` for the reminder. */
+interface Memory { since: string; rung: string[]; forces?: string[]; chat?: Record<string, Told> }
+/** The STALL line of a stall: its held notice, when it was made, and when it was first seen typed. */
+interface Told { line: string; at: number; typed?: number }
 
 const code = (err: unknown): string => (err as { code?: string }).code ?? (err as Error).name
 const memoryFile = (root?: string): string => join(stateDir(root), 'stall.json')
@@ -104,7 +111,7 @@ export function findStalls(since: number, o: StallOptions = {}): Stall[] {
 function recall(now: number, root?: string): Memory {
   try {
     const m = JSON.parse(readFileSync(memoryFile(root), 'utf8')) as Memory
-    if (!Number.isFinite(Date.parse(m.since)) || !Array.isArray(m.rung) || !Array.isArray(m.forces ?? [])) throw new Error('not a stall memory')
+    if (!Number.isFinite(Date.parse(m.since)) || !Array.isArray(m.rung) || !Array.isArray(m.forces ?? []) || typeof (m.chat ?? {}) !== 'object') throw new Error('not a stall memory')
     return m
   } catch { return { since: new Date(now - 24 * 60 * 60_000).toISOString(), rung: [] } } // broken: better to ring twice than to forget
 }
@@ -188,40 +195,81 @@ const openAsks = (kov: string, root?: string): string[] => {
   try { return readAsks(kov, root).filter((a) => a.status === 'open' && a.phone === 'offered').map((a) => a.id) } catch { return [] } // findStalls rings for a broken file
 }
 
-/** Rings for every stall that is due and has not rung; whatever else waits goes along in the same message. */
-export async function faultStalled(send: NotifyFn, o: StallOptions = {}): Promise<Stall[]> {
+/** One look at everything that waits: a due stall gets its STALL line in the Desk chat, one the Desk did not end rings the phone, once.
+ *  Whatever else waits goes along in the same message. `via` says which rung each returned stall has just reached. */
+export async function faultStalled(send: NotifyFn, o: StallOptions = {}): Promise<Array<Stall & { via: 'chat' | 'phone' }>> {
   const now = o.now ?? Date.now()
   if (!existsSync(memoryFile(o.root))) { remember({ since: new Date(now).toISOString(), rung: [] }, o.root); return [] } // older mail had other rules
-  const mem = recall(now, o.root)
-  const all = findStalls(Date.parse(mem.since), { ...o, now }), fresh = all.filter((s) => !mem.rung.includes(s.key))
-  const held = heldNotices(o.root), lineOf = (s: Stall): Held | undefined => held.find((h) => s.key === h.id || `${s.key}.md` === h.packet)
-  if (!fresh.some((s) => now - s.at > (s.idle && lineOf(s) ? SHORT_FAULT_MS : STALL_MS))) return []
-  const rung = [...mem.rung.filter((k) => all.some((s) => s.key === k)), ...fresh.map((s) => s.key)]
-  const groups = new Map<string, Stall[]>()
-  for (const s of fresh) { const g = s.desk && s.leg !== 'unreadable' ? `${s.who} waits on ${s.desk}` : 'Not readable'; groups.set(g, [...(groups.get(g) ?? []), s]) }
-  const lines = [...groups].map(([g, list]) => {
-    list.sort((a, b) => a.at - b.at)
-    return `${g}${list[0]!.leg === 'unreadable' ? '' : ` for ${Math.round((now - list[0]!.at) / 60_000)} min`}: ${list.slice(0, 5).map((s) => s.what).join('; ')}${list.length > 5 ? `; and ${list.length - 5} more` : ''}.`
+  const mem = recall(now, o.root), all = findStalls(Date.parse(mem.since), { ...o, now }), held = heldNotices(o.root)
+  const own = (s: Stall): Held | undefined => held.find((h) => s.key === h.id || `${s.key}.md` === h.packet)
+
+  // where each stall stands
+  const chat: Record<string, Told> = {}
+  for (const s of all) {
+    const t = mem.chat?.[s.key]
+    if (t) chat[s.key] = t.typed === undefined && !isHeld(t.line, o.root) ? { ...t, typed: now } : t
+  }
+  for (const t of Object.values(mem.chat ?? {})) if (!Object.values(chat).some((c) => c.line === t.line)) delivered(t.line, o.root) // ended before it was typed
+  const base: Memory = { ...mem, chat, rung: mem.rung.filter((k) => all.some((s) => s.key === k)) }
+  if (JSON.stringify([base.chat, base.rung]) !== JSON.stringify([mem.chat ?? {}, mem.rung])) remember(base, o.root)
+
+  const fresh = all.filter((s) => !base.rung.includes(s.key) && !chat[s.key])
+  const due = fresh.filter((s) => now - s.at > (s.idle && own(s) ? SHORT_FAULT_MS : STALL_MS))
+  const stuck = due.some((s) => own(s)) // its own line cannot be typed, so another one cannot either
+  const late = all.filter((s) => {
+    const t = chat[s.key]
+    return t && !base.rung.includes(s.key) && (t.typed === undefined ? now - t.at > SHORT_FAULT_MS : now - t.typed > STALL_MS)
   })
-  const owed = fresh.flatMap((s) => lineOf(s) ?? []), why = blockedWhy(owed)
-  if (why) lines.push(`The chat line cannot be typed. ${why}`)
-  // what waits on Forces, a relayed need or a tap on the phone, is no fault of the Desk's
-  const agents = new Set(fresh.flatMap((s) => (s.desk ? KOVS.filter((k) => deskFor(k) === s.desk) : [])))
-  const his = [...forcesWaits(Date.parse(mem.since), { ...o, now }).filter((w) => agents.has(w.kov)).map((w) => `${w.kov} for ${w.key.split('@')[0]}${w.deadline === null ? '' : `, deadline ${clock(w.deadline)}`}`),
-    ...[...agents].flatMap((k) => openAsks(k, o.root).map((id) => `${k} for a YES or NO on ${id}`))]
-  if (his.length) lines.push(`On Forces, not on the Desk: ${his.join('; ')}.`)
-  remember({ ...mem, rung }, o.root) // first: a memory that cannot be written must not ring every minute
+  if (!due.length && !late.length) return []
+
+  const say = (list: Stall[]): string[] => {
+    const groups = new Map<string, Stall[]>()
+    for (const s of list) { const g = s.desk && s.leg !== 'unreadable' ? `${s.who} waits on ${s.desk}` : 'Not readable'; groups.set(g, [...(groups.get(g) ?? []), s]) }
+    const lines = [...groups].map(([g, l]) => {
+      l.sort((a, b) => a.at - b.at)
+      return `${g}${l[0]!.leg === 'unreadable' ? '' : ` for ${Math.round((now - l[0]!.at) / 60_000)} min`}: ${l.slice(0, 5).map((s) => s.what).join('; ')}${l.length > 5 ? `; and ${l.length - 5} more` : ''}.`
+    })
+    // what waits on Forces, a relayed need or a tap on the phone, is no fault of the Desk's
+    const agents = new Set(list.flatMap((s) => (s.desk ? KOVS.filter((k) => deskFor(k) === s.desk) : [])))
+    const his = [...forcesWaits(Date.parse(mem.since), { ...o, now }).filter((w) => agents.has(w.kov)).map((w) => `${w.kov} for ${w.key.split('@')[0]}${w.deadline === null ? '' : `, deadline ${clock(w.deadline)}`}`),
+      ...[...agents].flatMap((k) => openAsks(k, o.root).map((id) => `${k} for a YES or NO on ${id}`))]
+    if (his.length) lines.push(`On Forces, not on the Desk: ${his.join('; ')}.`)
+    return lines
+  }
+
+  const out: Array<Stall & { via: 'chat' | 'phone' }> = []
+  if (due.length && !stuck) {
+    const id = `stall-${now}`, lines = say(fresh), waits = fresh.some((s) => s.leg !== 'unreadable')
+    const line = `[bion/stall-net] STALL: ${lines.join(' ')} ${waits ? 'Poll and answer by mail now. A need that already lies with Forces: answer it with waits-on=forces and re=<its id>.' : 'Look at it now.'} Forces's phone rings if this still stands in ${STALL_MS / 60_000} min.`
+    const next: Memory = { ...base, chat: { ...chat, ...Object.fromEntries(fresh.map((s) => [s.key, { line: id, at: now }])) } }
+    remember(next, o.root) // first: a line with no memory would be made anew every minute
+    try {
+      hold({ id, from: 'bion', to: fresh.find((s) => s.desk)?.desk ?? 'desktop', intent: 'stall', line: line.replace(/[\r\n"]+/g, ' '), at: new Date(now).toISOString(), pushKey: `notify:${id}` }, o.root)
+    } catch (err) { remember(base, o.root); throw err }
+    noticeLog(`STALLED: ${lines.join(' ')} The Desk chat is told first.`, o.root)
+    Object.assign(base, next)
+    out.push(...fresh.map((s) => ({ ...s, via: 'chat' as const })))
+  }
+
+  const ring = [...late, ...(stuck ? fresh : [])]
+  if (!ring.length) return out
+  const lines = say(ring), told = ring.flatMap((s) => chat[s.key] ?? [])
+  const owed = held.filter((h) => ring.some((s) => own(s)?.id === h.id) || told.some((t) => t.line === h.id)), why = blockedWhy(owed)
+  if (owed.length) lines.push(`The chat line cannot be typed. ${why}`.trim())
+  const typed = Math.min(...told.flatMap((t) => t.typed ?? []))
+  if (Number.isFinite(typed)) lines.push(`The Desk was told in its chat ${Math.round((now - typed) / 60_000)} min ago and has not cleared it.`)
+  remember({ ...base, rung: [...base.rung, ...ring.map((s) => s.key)] }, o.root) // first: a memory that cannot be written must not ring every minute
   try {
     // ids only: a push leaves this machine
-    const r = await send({ title: 'Bion STALLED', message: `${lines.join('\n')}\n${fresh.some((s) => s.leg !== 'unreadable') ? 'The Desk has not answered since. Wake it: open its chat and say "poll".' : 'The Desk must look at it.'}`, priority: 5, tags: ['bion', 'warning'] })
+    const r = await send({ title: 'Bion STALLED', message: `${lines.join('\n')}\n${ring.some((s) => s.leg !== 'unreadable') ? 'Wake the Desk: open its chat and say "poll".' : 'The Desk must look at it.'}`, priority: 5, tags: ['bion', 'warning'] })
     if (!r.sent) {
       if (!r.dryRun) throw new Error(`ntfy refused the stall fault (${r.status}), trying again at the next check`)
-      remember(mem, o.root)
-      return []
+      remember(base, o.root)
+      return out
     }
     // one ring for one mail, and for one blockage
     for (const h of owed) patchHeld(h.id, { pushed: h.pushed ?? { at: new Date(now).toISOString(), status: r.status, by: 'fault' }, ...(h.blocked ? { blocked: { ...h.blocked, said: true } } : {}) }, o.root)
-  } catch (err) { remember(mem, o.root); throw err }
+  } catch (err) { remember(base, o.root); throw err }
   noticeLog(`STALLED: ${lines.join(' ')} The phone was told.`, o.root)
-  return fresh
+  return [...out, ...ring.map((s) => ({ ...s, via: 'phone' as const }))]
 }

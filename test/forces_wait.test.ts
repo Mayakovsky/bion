@@ -5,14 +5,19 @@ import { join } from 'node:path'
 import { sendMail } from '../src/cli/mail.js'
 import { forcesWaitError, readDeadline } from '../src/comms/forcesWait.js'
 import type { NotifyInput } from '../src/notify/ntfy.js'
+import { delivered, heldNotices } from '../src/notify/delivery.js'
 import { faultForces, faultStalled } from '../src/notify/stall.js'
 
 // 29 Dec 2026: the alarm said "kov3 waits on desktop3" while the command already lay with Forces (Desk mail c8726e45).
 const min = 60_000, NEED = 'e99490c6-0000-4000-8000-000000000000'
-let root = '', mailRoot = '', t0 = 0, n = 0, rings: NotifyInput[] = []
+let root = '', mailRoot = '', t0 = 0, n = 0, rings: NotifyInput[] = [], lines: string[] = []
 const ok = async (i: NotifyInput) => { rings.push(i); return { sent: true, dryRun: false, status: 200 } }
-/** One run of the checker, in its order. */
-const check = async (at: number, how: Parameters<typeof faultForces>[0] = ok) => ({ stalled: await faultStalled(how, { root, mailRoot, now: at }), forces: await faultForces(how, { root, mailRoot, now: at }) })
+/** One run of the checker, in its order, and the daemon typing what it left for the Desk chat. */
+const check = async (at: number, how: Parameters<typeof faultForces>[0] = ok) => {
+  const stalled = await faultStalled(how, { root, mailRoot, now: at }), forces = await faultForces(how, { root, mailRoot, now: at })
+  for (const h of heldNotices(root)) { lines.push(h.line); delivered(h.id, root) }
+  return { stalled, forces }
+}
 const mail = (to: string, intent: string, fields: Record<string, string>, note: string, at: number, id = `${(++n).toString(16).padStart(8, 'a')}-test`): string => {
   const dir = join(mailRoot, to, 'read'), p = join(dir, `${id}.md`)
   mkdirSync(dir, { recursive: true })
@@ -25,7 +30,7 @@ const ack = (at: number, fields: Record<string, string> = {}): string => mail('k
 const iso = (at: number): string => new Date(at).toISOString()
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'bion-forces-')); mailRoot = join(root, 'mail'); rings = []
+  root = mkdtempSync(join(tmpdir(), 'bion-forces-')); mailRoot = join(root, 'mail'); rings = []; lines = []
   t0 = Math.floor(Date.now() / 1000) * 1000 - 60 * min
   writeFileSync(join(root, 'stall.json'), JSON.stringify({ since: iso(t0 - min), rung: [] }))
   writeFileSync(join(root, 'kov3.json'), JSON.stringify({ agent: 'kov3', state: 'idle' }))
@@ -35,18 +40,19 @@ describe('a need the Desk has relayed waits on Forces', () => {
   it('no ack: the Desk is the one who is waited on; the ack without a deadline: one line that names it, then silence', async () => {
     need()
     expect((await check(t0 + 11 * min)).stalled).toHaveLength(1)
-    expect(rings[0]!.message).toMatch(/^kov3 waits on desktop3 for 11 min: need e99490c6/)
+    expect(lines[0]).toMatch(/STALL: kov3 waits on desktop3 for 11 min: need e99490c6/)
     ack(t0 + 12 * min)
     expect((await check(t0 + 13 * min)).forces).toHaveLength(1)
-    expect(rings[1]).toMatchObject({ title: 'Bion: waits on Forces', priority: 3 })
-    expect(rings[1]!.message).toMatch(/^kov3 waits on Forces: need e99490c6: Run the elevated command\. No deadline\./)
+    expect(rings[0]).toMatchObject({ title: 'Bion: waits on Forces', priority: 3 })
+    expect(rings[0]!.message).toMatch(/^kov3 waits on Forces: need e99490c6: Run the elevated command\. No deadline\./)
     for (const m of [14, 30, 600, 6000]) await check(t0 + m * min)
-    expect(rings).toHaveLength(2)
+    expect(rings).toHaveLength(1)
   })
   it('acked in time it never rings as a Desk stall; with a deadline it rings once more, an hour before', async () => {
     need(); ack(t0 + 5 * min, { deadline: iso(t0 + 600 * min) })
     for (const m of [6, 11, 60, 539]) await check(t0 + m * min)
     expect(rings.map((r) => r.title)).toEqual(['Bion: waits on Forces'])
+    expect(lines).toEqual([])
     expect(rings[0]!.message).toMatch(/Deadline \w+,? \d+ \w+,? \d\d:\d\d\./)
     for (const m of [540, 541, 599, 700]) await check(t0 + m * min)
     expect(rings).toHaveLength(2)
@@ -86,7 +92,10 @@ describe('a need the Desk has relayed waits on Forces', () => {
     writeFileSync(join(root, 'kov3.asks.json'), JSON.stringify([{ id: 'ask-111111', status: 'open', phone: 'offered' }, { id: 'ask-222222', status: 'done', phone: 'offered' }]))
     need(t0 + 5 * min, 'bbbbbbbb-test', 'Another one.')
     await check(t0 + 16 * min)
-    expect(rings[1]!.message).toMatch(/^kov3 waits on desktop3 for 11 min: need bbbbbbbb\.\nOn Forces, not on the Desk: kov3 for e99490c6; kov3 for a YES or NO on ask-111111\.\n/)
+    const both = /kov3 waits on desktop3 for \d+ min: need bbbbbbbb\.\sOn Forces, not on the Desk: kov3 for e99490c6; kov3 for a YES or NO on ask-111111\.\s/
+    expect(lines[0]).toMatch(both)
+    await check(t0 + 17 * min); await check(t0 + 28 * min)
+    expect(rings[1]!.message).toMatch(both)
   })
   it('ntfy refuses: tried again, reminder too; a broken memory rings again', async () => {
     need(); ack(t0 + min, { deadline: iso(t0 + 300 * min) })

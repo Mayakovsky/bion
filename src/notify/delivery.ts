@@ -149,6 +149,9 @@ export function heldNotices(root?: string): Held[] {
   return out.sort((a, b) => a.at.localeCompare(b.at))
 }
 
+/** By the file alone: one that is being rewritten cannot always be read, and must not pass for a typed line. */
+export const isHeld = (id: string, root?: string): boolean => existsSync(file(id, root))
+
 export function patchHeld(id: string, patch: Partial<Held>, root?: string): void {
   try { write({ ...(JSON.parse(readFileSync(file(id, root), 'utf8')) as Held), ...patch }, root) } catch { /* already delivered */ }
 }
