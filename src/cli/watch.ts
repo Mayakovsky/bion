@@ -4,7 +4,7 @@ import { isAsleep, readState, unreadCount } from '../core/agentState.js'
 import { LineTail, newestLog, parseLine, readResult, wakeLogDir, type WakeLogLine } from '../core/wakeLog.js'
 import { liveWakeRun, readWakeRecord } from '../core/wakeRecord.js'
 
-// `bion watch <agent> [--once]`: a console per Kov (Forces, 21 Dec 2026): kov3's stands; kov's, kov2's and kov4's open for a round and close with it (--once). It shows the agent's daemon-launched rounds as they run
+// `bion watch <agent> [--once]`: a console per Kov (Forces, 21 Dec 2026). The daemon opens it for a round and it closes with it (--once); without --once it stands. It shows the agent's daemon-launched rounds as they run
 // and an idle banner between them. It only reads files: closing it, or restarting the daemon, changes nothing for either side.
 // scripts/install-consoles.ps1 sets them up.
 

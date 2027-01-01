@@ -46,7 +46,7 @@ export const WAKE_ALLOWED_TOOLS = ['Bash(bion:*)', 'PowerShell(bion:*)', 'Read',
 /** Agents whose wakes run a whole round: every Kov (Forces, 21 Dec 2026). Folders are under the dev root; `home` is where the session starts. */
 export const FULL_WAKE_AGENTS: Record<string, { home: string; dirs: string[]; identity?: string; consoleTask?: string }> = {
   kov: {
-    home: 'emanate', dirs: ['kov', 'bion'], consoleTask: 'BionConsole-kov', // scripts/install-consoles.ps1; kov3's console is a standing one
+    home: 'emanate', dirs: ['kov', 'bion'], consoleTask: 'BionConsole-kov', // scripts/install-consoles.ps1
     // his lane folder's CLAUDE.md only points to kov/CLAUDE.md, and his memory belongs to sessions started in the dev root, so the prompt says who he is
     identity:
       `You are the original Kov: the Ghostcode lane, in the emanate folder you start in, reporting to desktop. Your identity and standing rules are in kov/CLAUDE.md under the dev root: read it first. ` +
@@ -54,7 +54,7 @@ export const FULL_WAKE_AGENTS: Record<string, { home: string; dirs: string[]; id
       `emanate/fx-core, fx-lab, fx-probe and halo-fxcore are Kov2's lane and Northing is Kov3's: never act there.`,
   },
   kov2: { home: 'kov2', dirs: ['emanate', 'bion'], consoleTask: 'BionConsole-kov2' }, // as his launcher, kov2.cmd
-  kov3: { home: 'kov3', dirs: ['Northing', 'bion'] },
+  kov3: { home: 'kov3', dirs: ['Northing', 'bion'], consoleTask: 'BionConsole-kov3' },
   kov4: { home: 'kov4', dirs: ['emote-suite', 'bion'], consoleTask: 'BionConsole-kov4' },
 }
 /** BION_WAKE_FULL=off (in .env.local, then a daemon restart) turns every full profile back to narrow. */
