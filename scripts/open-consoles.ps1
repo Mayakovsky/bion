@@ -1,4 +1,4 @@
-# open-consoles.ps1: viewer consoles (`bion watch <agent>`), standing, or with -Once for one round: that one closes when the round ends. Opens only those not already open, so it is safe
+# open-consoles.ps1: viewer consoles (`bion watch <agent>`), standing, or with -Once for one round: that one closes 5 minutes after the round ends. Opens only those not already open, so it is safe
 # to run again. Needs the logged-in desktop: run it there, or through a BionConsole-<agent> task (install-consoles.ps1).
 param([string[]]$Agents = @('kov3'), [switch]$Once)
 $repo = Split-Path -Parent $PSScriptRoot

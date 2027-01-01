@@ -1,5 +1,5 @@
 # install-consoles.ps1: the tasks that put the viewer consoles on the desktop (Forces, 21 Dec 2026): BionConsole-kov, -kov2, -kov3
-# and -kov4. No trigger: the daemon runs them when a round starts, and the window closes with the round. Tasks, because they reach
+# and -kov4. No trigger: the daemon runs them when a round starts, and the window closes 5 minutes after it. Tasks, because they reach
 # the desktop from any session, and restarting the daemon leaves the windows alone.
 # Remove: Get-ScheduledTask BionConsole* | Unregister-ScheduledTask -Confirm:$false
 $ErrorActionPreference = 'Stop'
