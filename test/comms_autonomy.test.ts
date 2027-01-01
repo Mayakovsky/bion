@@ -67,7 +67,7 @@ describe('wake profiles (Part A)', () => {
     expect(place('kov')).toEqual(['emanate', 'kov', 'bion'].map((d) => join('C:/dev', d)))
     expect(place('kov4')).toEqual(['kov4', 'emote-suite', 'bion'].map((d) => join('C:/dev', d)))
     expect(place('kov2')).toEqual(['kov2', 'emanate', 'bion'].map((d) => join('C:/dev', d)))
-    expect(['kov', 'kov2', 'kov3', 'kov4'].map((a) => FULL_WAKE_AGENTS[a]!.consoleTask)).toEqual(['BionConsole-kov', 'BionConsole-kov2', undefined, 'BionConsole-kov4']) // kov3's stands
+    expect(['kov', 'kov2', 'kov3', 'kov4'].map((a) => FULL_WAKE_AGENTS[a]!.consoleTask)).toEqual(['BionConsole-kov', 'BionConsole-kov2', 'BionConsole-kov3', 'BionConsole-kov4'])
     expect(fullWakePrompt('kov')).toMatch(/You are kov,.*Ghostcode.*kov\/CLAUDE\.md.*Kov2's lane.*--as kov`.*--to desktop --intent/s)
     expect(fullWakePrompt('kov4')).toMatch(/You are kov4,.*Read CLAUDE\.md.*--as kov4`.*--to desktop4 --intent/s)
     expect(fullWakePrompt('kov2')).toMatch(/You are kov2,.*Read CLAUDE\.md.*--as kov2`.*--to desktop2 --intent/s)
