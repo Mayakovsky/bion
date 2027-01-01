@@ -95,11 +95,11 @@ describe('the console', () => {
     expect(l.tick()).toMatch(/quick round/)
   })
 
-  it('a one-round window closes 20 s after its round, not during the next one, and after a minute if none began', () => {
+  it('a one-round window closes 5 minutes after its round, not during the next one, and after a minute if none began', () => {
     const over = onceClock()
-    expect([over(false, 0), over(true, 5_000), over(true, 900_000), over(false, 901_000), over(false, 920_000)]).toEqual([false, false, false, false, false])
-    expect(over(true, 920_500)).toBe(false)
-    expect([over(false, 930_000), over(false, 949_000), over(false, 950_000)]).toEqual([false, false, true])
+    expect([over(false, 0), over(true, 5_000), over(true, 900_000), over(false, 901_000), over(false, 1_200_000)]).toEqual([false, false, false, false, false])
+    expect(over(true, 1_200_500)).toBe(false)
+    expect([over(false, 1_300_000), over(false, 1_599_000), over(false, 1_600_000)]).toEqual([false, false, true])
     const none = onceClock()
     expect([none(false, 0), none(false, 59_000), none(false, 60_000)]).toEqual([false, false, true])
   })

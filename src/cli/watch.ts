@@ -4,7 +4,7 @@ import { isAsleep, readState, unreadCount } from '../core/agentState.js'
 import { LineTail, newestLog, parseLine, readResult, wakeLogDir, type WakeLogLine } from '../core/wakeLog.js'
 import { liveWakeRun, readWakeRecord } from '../core/wakeRecord.js'
 
-// `bion watch <agent> [--once]`: a console per Kov (Forces, 21 Dec 2026). The daemon opens it for a round and it closes with it (--once); without --once it stands. It shows the agent's daemon-launched rounds as they run
+// `bion watch <agent> [--once]`: a console per Kov (Forces, 21 Dec 2026). The daemon opens it for a round and it closes 5 minutes after it (--once); without --once it stands. It shows the agent's daemon-launched rounds as they run
 // and an idle banner between them. It only reads files: closing it, or restarting the daemon, changes nothing for either side.
 // scripts/install-consoles.ps1 sets them up.
 
@@ -122,8 +122,11 @@ export function watch(agent: string, out: (s: string) => void = (s) => void proc
   }
 }
 
+/** How long a round's window stays open after the round, to read its end: one rule for every Kov (Forces, 1 Jan 2027). */
+export const LINGER_MS = 5 * 60_000
+
 /** --once: true when the window should close: `lingerMs` after its round ended, or `waitMs` after opening if none began. */
-export function onceClock(lingerMs = 20_000, waitMs = 60_000): (running: boolean, now: number) => boolean {
+export function onceClock(lingerMs = LINGER_MS, waitMs = 60_000): (running: boolean, now: number) => boolean {
   let from: number | null = null
   let ran = false
   return (running, now) => {
